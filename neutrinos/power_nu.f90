@@ -53,10 +53,11 @@ contains
       dtau_a = s2tau(i1)+taudot*(t_x-stime(i1))-sim%tau
    endfunction
 
-   real function sf_a(a0)
-      use variables, only: stime,s2a,ia,s_fi
+   real function sf_raw(a0)
+      use variables, only: stime,s2a
       implicit none
-      real a0,tdoa
+      real, intent(in) :: a0
+      real tdoa
       integer i1,i2
 
       i1 = 1
@@ -65,9 +66,16 @@ contains
       enddo
       i2=i1+1
       tdoa = (stime(i2)-stime(i1))/(s2a(i2)-s2a(i1))
-      sf_a = (stime(i1)+tdoa*(a0-s2a(i1)))*omhsq0-s_fi
-      if (sf_a < 0) sf_a = 0
+      sf_raw = (stime(i1)+tdoa*(a0-s2a(i1)))*omhsq0
+   endfunction
 
+   real function sf_a(a0)
+      use variables, only: s_fi
+      implicit none
+      real, intent(in) :: a0
+
+      sf_a = sf_raw(a0)-s_fi
+      if (sf_a < 0) sf_a = 0
    endfunction
 
    function get_f_nr(a) result(f_nr_a)
@@ -151,6 +159,8 @@ contains
          k2 = 0.0d0
          b2 = (lpk(:,1) - lpk(:,3)) / (la(1) - la(3))
       end where
+      ! 求值用 log(a)-la(1)，一次项系数随坐标原点平移。
+      b2 = b2 + 2 * k2 * la(1)
       c2 = lpk(:,1)
       log_a = log(a)-la(1)
       spk = exp((k2 * log_a ** 2 + b2 * log_a + c2)/2)
