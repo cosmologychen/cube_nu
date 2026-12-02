@@ -9,8 +9,25 @@ OBJFILE:=$(addprefix ,$(notdir $(MODEFILE:.f90=.o)))
 
 all: gadget.x  cicpower.x ic.x fof.x dsp.x cdm2nu.x # int2real.x# fof_merge.x #gadget_snap_fof.x
 	@echo "made:" $^
-ic.x: ic.o parameters.o  parameters.o pencil_fft.o# power_nu.o  variables.o
-	$(FC) $(XFLAG) $(OPTIONS) $(FFTFLAG) $^ -o $@
+IC_IMPL ?= original
+ifeq ($(IC_IMPL),original)
+IC_OBJECTS = ic.o parameters.o pencil_fft.o
+else ifeq ($(IC_IMPL),tile_i4)
+IC_OBJECTS = ic_multi.o parameters.o
+
+# Recompile the tile entry point if the requested noise-mode or lightcone macros may differ.
+ic_multi.o: ic_multi.f90 Makefile parameters.o force_ic_link
+	$(FC) $(OFLAG) $(OPTIONS) $(IC_MULTI_OPTIONS) $(FFTFLAG) $< -o $@
+else
+$(error Unsupported IC_IMPL '$(IC_IMPL)'; use original or tile_i4)
+endif
+
+# Both implementations use the same executable name. Always relink the selected
+# entry point, even when switching back to objects older than the existing ic.x.
+.PHONY: force_ic_link
+ic.x: $(IC_OBJECTS) force_ic_link
+	$(FC) $(XFLAG) $(OPTIONS) $(FFTFLAG) $(IC_OBJECTS) -o $@
+force_ic_link:
 cicpower.x: cicpower.o parameters.o pencil_fft.o powerspectrum.o# power_nu.o variables.o
 	$(FC) $(XFLAG) $(OPTIONS) $(FFTFLAG) $^ -o $@
 dsp.x: parameters.o pencil_fft.o powerspectrum.o displacement.o

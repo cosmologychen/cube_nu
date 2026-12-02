@@ -29,7 +29,8 @@ make
 
 # 编译工具程序 (位于 utilities 目录)
 cd utilities
-make ic.x        # 初始条件生成程序
+make ic.x                  # 初始条件生成程序（默认原版）
+# 需要分层版时：make ic.x IC_IMPL=tile_i4；再次 make ic.x 切回原版
 make cicpower.x  # CIC 功率谱计算程序
 make fof.x       # FoF 晕查找及束缚检查
 make dsp.x       # 位移场计算程序
@@ -38,6 +39,18 @@ make gadget.x    # Gadget 格式输出程序
 make int2real.x  # 整型转实型程序
 cd ..
 ```
+
+分层版（`utilities/ic_multi.f90`）与原版共用输出目录、种子和 `noise_<image>.bin`（Box–Muller 前的 R4 均匀随机数）：
+- 默认开启 `READ_NOISE`，与原版开启 `READ_NOISE` 时消费同一份 `noise_<image>.bin` 并生成同一初始条件（仅存在分层求势与原版全局 FFT 求势之间的数值差异）。
+- 支持通过 `IC_MULTI_OPTIONS` 切换噪声/谱长参数：
+  ```bash
+  make ic.x IC_IMPL=tile_i4 IC_MULTI_OPTIONS=-DNO_READ_NOISE  # 自动选种，保存 seed 和 noise
+  make ic.x IC_IMPL=tile_i4 IC_MULTI_OPTIONS=-DREAD_SEED      # 只读 seed，重生并保存 noise
+  ```
+- `READ_SEED` 会关闭默认的 `READ_NOISE`；显式同时指定 `READ_SEED` 与 `READ_NOISE` 会报错；若谱表长度与 `parameters.f90` 中的 `npbin` 不同，可附加 `-DIC_MULTI_NK=<点数>`。
+- 分层版要求输出目录中尚无 IC 五件套（以及光锥模式下的 `a_grid`），不会覆盖已有产物；不支持 BCC 初始粒子格。
+- 可选光锥模式：在 `IC_MULTI_OPTIONS` 中加入 `-DIC_LIGHTCONE`（可选 `-DIC_LC_OBSERVER_X/Y/Z` 覆盖默认盒中心观察者坐标 Mpc/h；可选 `-DIC_LC_AGRID_N=<每image单轴点数>` 指定与 `ng` 解耦的 `a_grid` 分辨率，默认 `ng`）。开启光锥后需在 `nupath` 下提供 5 行 `s_a_tau_H.txt`（依次为 `t, a, tau, chi, H`，第 5 行兼容数组或单标量；注意勿覆盖当前主模拟尚未切换的 4 行表）。开启后每 image 额外输出无头 Fortran stream R4 的 `a_grid`（x 最快），不写 `D_grid`。
+- 当前已验收边界：256³ 粒子（`nn=1` 与 `nn=2`）、零质量中微子与调试光速；有质量中微子、真实光速以及与光锥主模拟的联调演化尚未验收，原版编译和运行方式保持不变。
 
 ## 运行
 
@@ -212,7 +225,8 @@ cube_nu_new/
 ├── Green/           # Green 函数相关
 ├── neutrinos/       # 中微子相关模块
 ├── utilities/       # 工具程序
-│   ├── ic.f90       # 初始条件生成
+│   ├── ic.f90       # 初始条件生成（原版）
+│   ├── ic_multi.f90 # 分层初始条件生成（含可选光锥）
 │   ├── cicpower.f90 # 功率谱计算
 │   ├── fof.f90      # FoF 晕查找及结果输出
 │   ├── bound.f90    # 束缚检查
