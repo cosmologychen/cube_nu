@@ -4,20 +4,130 @@ subroutine kick
    use pencil_fft
    use cubefft
    use power_nu
+#ifdef CUDA
+   use iso_c_binding
+#endif
+#ifdef CUDA_OVERLAP
+   use cube_gpu_layout_mod
+#ifndef ZIPX
+#error "CUDA_OVERLAP requires -DZIPX"
+#endif
+#endif
    implicit none
+#ifdef CUDA
+  interface
+#ifdef CUDA_OVERLAP
+      function cube_overlap_gpu_start(ires,ixyz3,ratio_sf,apm3, &
+                rhoc,idx_b_r,xp,tf3_2,tf3_4,tf3_6,tf3_8,mass_pm3,mass_pp,a_mid,dt,istep, &
+                layout,do_pp,vfield_arg,has_vfield,sigma_vi_merge,refresh_greens) &
+                bind(C,name='cube_overlap_gpu_start') result(handle)
+          use iso_c_binding
+          import :: cube_gpu_layout_t
+          integer(c_int),intent(in) :: ires(*),ixyz3(*),ratio_sf(*)
+          real(c_float),intent(in) :: apm3(*)
+          integer(c_int),intent(inout) :: rhoc(*)
+          integer(c_int64_t),intent(inout) :: idx_b_r(*)
+          integer(c_int16_t),intent(inout) :: xp(*)
+          real(c_float),intent(in) :: tf3_2(*),tf3_4(*),tf3_6(*),tf3_8(*)
+          real(c_float),value :: mass_pm3,mass_pp,a_mid,dt
+          integer(c_int),value :: istep
+          type(cube_gpu_layout_t),intent(in) :: layout
+          integer(c_int),value :: do_pp
+          real(c_float),intent(in) :: vfield_arg(*)
+          integer(c_int),value :: has_vfield
+          real(c_float),value :: sigma_vi_merge
+          integer(c_int),value :: refresh_greens
+          type(c_ptr) :: handle
+      end function cube_overlap_gpu_start
+      subroutine cube_overlap_try_merge_tile(handle,itile,iteam,vp,pm2_start_sec,pm2_end_sec) &
+                    bind(C,name='cube_overlap_try_merge_tile')
+          use iso_c_binding
+          type(c_ptr),value :: handle
+          integer(c_int),value :: itile,iteam
+#ifdef ZIPV
+          integer(c_int16_t),intent(inout) :: vp(*)
+#else
+          real(c_float),intent(inout) :: vp(*)
+#endif
+          real(c_double),value :: pm2_start_sec,pm2_end_sec
+      end subroutine cube_overlap_try_merge_tile
+      function cube_overlap_should_steal(handle) &
+                    bind(C,name='cube_overlap_should_steal') result(res)
+          use iso_c_binding
+          type(c_ptr),value :: handle
+          integer(c_int) :: res
+      end function cube_overlap_should_steal
+      function cube_overlap_claim_cpu_subtile(handle,it_fortran,itile_fortran) &
+                    bind(C,name='cube_overlap_claim_cpu_subtile') result(ok)
+          use iso_c_binding
+          type(c_ptr),value :: handle
+          integer(c_int),intent(out) :: it_fortran,itile_fortran
+          integer(c_int) :: ok
+      end function cube_overlap_claim_cpu_subtile
+      subroutine cube_overlap_report_cpu_steal(handle,sub_idx,f2max_pm3_sub,f2max_pp_sub) &
+                    bind(C,name='cube_overlap_report_cpu_steal')
+          use iso_c_binding
+          type(c_ptr),value :: handle
+          integer(c_int),value :: sub_idx
+          real(c_float),value :: f2max_pm3_sub,f2max_pp_sub
+      end subroutine cube_overlap_report_cpu_steal
+      subroutine cube_overlap_gpu_finish(handle,vp,pm3_f2,pp_f2,vmax, &
+                    t_pm3,t_pp,t_merge,pt_pm3,pt_pp,team_pp,wait_sec) &
+                    bind(C,name='cube_overlap_gpu_finish')
+          use iso_c_binding
+          type(c_ptr),value :: handle
+#ifdef ZIPV
+          integer(c_int16_t),intent(inout) :: vp(*)
+#else
+          real(c_float),intent(inout) :: vp(*)
+#endif
+          real(c_float),intent(out) :: pm3_f2,pp_f2,vmax(3)
+          real(c_double),intent(out) :: t_pm3,t_pp,t_merge
+          real(c_double),intent(out) :: pt_pm3,pt_pp,team_pp,wait_sec
+      end subroutine cube_overlap_gpu_finish
+#endif
+  end interface
+#endif
 
   logical,parameter :: PM3=.true.
   logical,parameter :: PP=.true.
    logical,parameter :: PP_corr=.true.
+   logical :: cube_diag
+   integer :: cd_len, cd_stat
+   character(len=8) :: cd_env
    logical,parameter :: speedtest=.false.
-   integer inode,itile,np_phy,nl(3),nh(3),i1,i2,it,i3,isort(ns3),ires(ns3)
+   integer inode,itile,np_phy,nl(3),nh(3),i1,i2,it,i3,ires(ns3)
+#ifndef CUDA_OVERLAP
+   integer isort(ns3)
+#endif
    real,allocatable :: rho_th(:,:,:),phi_th(:,:,:),force_th(:,:,:,:)
    real(8),allocatable :: ptotal(:),ttotal(:)
    real(8) pt
    real npc_max(ns3),overden_phy
+   real(8) :: timeline(4)
+#ifdef CUDA_OVERLAP
+   real :: mass_pp_val
+   real(8) :: worker_anchor, pm2_t0, pm2_t1
+   type(c_ptr) :: overlap_handle
+   real(c_float) :: overlap_pm3_f2, overlap_pp_f2
+   real(c_double) :: overlap_t_pm3,overlap_t_pp,overlap_t_merge
+   real(c_double) :: overlap_pt_pm3,overlap_pt_pp,overlap_team_pp,overlap_wait
+   real(c_double) :: overlap_t_steal, steal_t0
+   type(cube_gpu_layout_t) :: gpu_layout
+   real(c_float) :: mass_pm3_c, mass_pp_c, sigma_vi_merge_c, vfield_dummy(1)
+   integer(c_int32_t) :: do_pp_c, has_vfield_c, refresh_greens_c
+   integer(c_int) :: steal_it_c, steal_itile_c, steal_claimed
+   real :: steal_f2_pm3, steal_f2_pp, steal_vmax_pm3(3), steal_vmax_sub(3), steal_vmax_all(3)
+#endif
 
    real rho_std(ngp*nnt,ngp*nnt,ngp*nnt)
    real rho_fin(ngp*nnt*nns,ngp*nnt*nns,ngp*nnt*nns)
+   cube_diag=.false.
+#ifdef CUDA_OVERLAP
+   worker_anchor=0.0d0
+#endif
+   call get_environment_variable('CUBE_DIAGNOSTICS', cd_env, cd_len, cd_stat)
+   if (cd_stat==0 .and. cd_len>=1 .and. cd_env(1:1)=='1') cube_diag=.true.
 
    !nu
    if (Mass_nu > 0) then
@@ -29,8 +139,79 @@ subroutine kick
    endif
    ! call interp_Pk_CDM
 
+#ifdef CUDA_OVERLAP
+   if (PP_corr .and. Mass_nu > 0) then
+      mass_pp_val = sim%mass_p_cdm*((1-f_nu)**2)
+   else
+      mass_pp_val = sim%mass_p_cdm
+   endif
+#endif
+#ifdef ZIPV
+   if (sigma_vi_new <= 0.) sigma_vi_new = sigma_vi
+#endif
+
+#ifdef CUDA_OVERLAP
+   ! PM3/PP depend on particle positions and clustering, not PM1/PM2 vp.
+   ! Prepare the metadata before launching CPU PM1.  Keep CPU PM unchanged.
+   napm=0
+   do itile=1,ns3
+      nl=(ixyz3(1:3,itile)-1)*ntt+1; nh=ixyz3(1:3,itile)*ntt
+      i1=ixyz3(4,itile); i2=ixyz3(5,itile); i3=ixyz3(6,itile)
+      np_phy=sum(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))
+      overden_phy=(real(np_phy)/(ntt*np_nc)**3)-1
+      npc_max(itile)=maxval(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))/64.
+      if (npc_max(itile)<24) then
+         ires(itile)=2
+      elseif (npc_max(itile)<114) then
+         ires(itile)=3
+      elseif (npc_max(itile)<320) then
+         ires(itile)=4
+      else
+         ires(itile)=5
+      endif
+      napm(ires(itile))=napm(ires(itile))+1
+   enddo
+   ! Spawn the GPU host thread BEFORE the CPU starts PM1/PM2.
+   if (cube_diag) worker_anchor=omp_get_wtime()
+   ! 布局只写一次（worker 线程创建前），线程生命周期内只读
+   call cube_gpu_fill_layout(gpu_layout)
+   mass_pm3_c = real(sim%mass_p_cdm, c_float)
+   mass_pp_c = real(mass_pp_val, c_float)
+   ! PP 以 PM3 为前提：PM3 关闭时不启动 worker，也不发 PP
+   do_pp_c = merge(1_c_int32_t, 0_c_int32_t, PP .and. PM3)
+   refresh_greens_c = merge(1_c_int32_t, 0_c_int32_t, Mass_nu > 0)
+   sigma_vi_merge_c = real(sigma_vi_new, c_float)
+   vfield_dummy(1) = 0.0_c_float
+   if (PM3) then
+#ifdef ZIPV
+      if (allocated(vfield)) then
+         has_vfield_c = 1_c_int32_t
+         overlap_handle=cube_overlap_gpu_start(ires,ixyz3,ratio_sf,apm3, &
+              rhoc,idx_b_r,xp,tf3_2,tf3_4,tf3_6,tf3_8, &
+              mass_pm3_c,mass_pp_c,a_mid,dt,int(istep,c_int),gpu_layout,do_pp_c, &
+              vfield,has_vfield_c,sigma_vi_merge_c,refresh_greens_c)
+      else
+         has_vfield_c = 0_c_int32_t
+         overlap_handle=cube_overlap_gpu_start(ires,ixyz3,ratio_sf,apm3, &
+              rhoc,idx_b_r,xp,tf3_2,tf3_4,tf3_6,tf3_8, &
+              mass_pm3_c,mass_pp_c,a_mid,dt,int(istep,c_int),gpu_layout,do_pp_c, &
+              vfield_dummy,has_vfield_c,sigma_vi_merge_c,refresh_greens_c)
+      endif
+#else
+      has_vfield_c = 0_c_int32_t
+      overlap_handle=cube_overlap_gpu_start(ires,ixyz3,ratio_sf,apm3, &
+           rhoc,idx_b_r,xp,tf3_2,tf3_4,tf3_6,tf3_8, &
+           mass_pm3_c,mass_pp_c,a_mid,dt,int(istep,c_int),gpu_layout,do_pp_c, &
+           vfield_dummy,has_vfield_c,sigma_vi_merge_c,refresh_greens_c)
+#endif
+   else
+      overlap_handle=c_null_ptr
+   endif
+   if (PM3 .and. .not.c_associated(overlap_handle)) error stop 'GPU worker did not start'
+#endif
    if (head) print*,'PM1' ! =====================================================
    call tic(11)
+   if (cube_diag) timeline(1)=omp_get_wtime()
    iapm=1; pm%pm_layer=1; pm%iapm=iapm; pm%nwork=nt; pm%nstart(:)=1; pm%nend(:)=nc
    pm%tile1(:)=1; pm%tile2(:)=nnt; pm%nloop=1; pm%nex=2; pm%nphy=nt; pm%gridsize=ratio_cs
    pm%tile_shift=1; pm%utile_shift=0; pm%m1=1; pm%m2=nt; pm%nforce=nc; pm%m1phi(:)=-2; pm%m2phi(:)=nc+3
@@ -38,6 +219,7 @@ subroutine kick
    call particle_mesh(rho1)
    sim%dt_pm1=0.5*sqrt(1./(sqrt(pm%f2max)*a_mid*G_grid))
    call toc(11)
+   if (cube_diag) timeline(2)=omp_get_wtime()
    if (head) then
       print*,'  pm%f2max =',pm%f2max; print*,'    sum of PM1 density =',testrho
       print*,'  real time =',tcat(11,istep),'secs'; print*,''
@@ -46,10 +228,19 @@ subroutine kick
 
    if (head) print*,'PM2' ! =====================================================
    call tic(12)
+   if (cube_diag) timeline(3)=omp_get_wtime()
    vmax=0; f2max=0; pt=0
+#ifdef CUDA_OVERLAP
+   pm2_t0=0.0d0; pm2_t1=0.0d0
+#endif
    allocate(ptotal(nnt**3),ttotal(nnt**3)); ptotal=0
+#ifdef CUDA_OVERLAP
+   !$omp paralleldo num_threads(nteam) schedule(dynamic,1) default(shared) &
+   !$omp& private(itile,iteam,pm,rho_th,force_th,vmax_team,f2max_team,pm2_t0,pm2_t1) reduction(max:vmax,f2max) reduction(+:pt)
+#else
    !$omp paralleldo num_threads(nteam) schedule(dynamic,1) default(shared) &
    !$omp& private(itile,iteam,pm,rho_th,force_th,vmax_team,f2max_team) reduction(max:vmax,f2max) reduction(+:pt)
+#endif
    do itile=1,nnt**3
       iteam=omp_get_thread_num()+1; iapm=1; pm%pm_layer=2; pm%iapm=iapm; pm%nwork=ngt; pm%nstart(:)=1-ngb
       pm%nend(:)=ngp+ngb; pm%nend(1)=pm%nend(1)+2; pm%tile1(:)=ixyz2(:,itile); pm%tile2(:)=ixyz2(:,itile)
@@ -58,9 +249,25 @@ subroutine kick
       pm%sigv1=sigma_vi; pm%sigv2=sigma_vi_new; pm%nc1(:)=1; pm%nc2(:)=nt
       allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
       allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
+#ifdef CUDA_OVERLAP
+      if (cube_diag) then
+         pm2_t0=omp_get_wtime()-worker_anchor
+      else
+         pm2_t0=0.0d0
+      endif
       call pm_thread(rho2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
+      if (cube_diag) then
+         pm2_t1=omp_get_wtime()-worker_anchor
+      else
+         pm2_t1=0.0d0
+      endif
 
       deallocate(rho_th,force_th)
+      if (PM3) call cube_overlap_try_merge_tile(overlap_handle,itile,iteam,vp,pm2_t0,pm2_t1)
+#else
+      call pm_thread(rho2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
+      deallocate(rho_th,force_th)
+#endif
       f2max=max(f2max,f2max_team); vmax=max(vmax,vmax_team)
    enddo
    !$omp endparalleldo
@@ -68,6 +275,8 @@ subroutine kick
    sim%vsim2phys=(1.5/sim%a)*box*h0*100.*sqrt(omega_m)/ng_global
    sim%dt_pm2=0.5*sqrt( 1. / (sqrt(f2max)*a_mid*G_grid) )
    call toc(12)
+   if (cube_diag) timeline(4)=omp_get_wtime()
+   if (head .and. cube_diag) write(*,'(A,1X,I0,4(1X,ES24.16E3))') "CUBE_CPU", istep, timeline
    if (head) then
       print*,'  sum of PM2 density',sum(ptotal),pt; print*,'  vmax =',vmax; print*,'  f2max =',f2max
       !print*,'  team time =',ttotal
@@ -105,11 +314,109 @@ subroutine kick
    ! error stop
 
 
+#ifdef CUDA_OVERLAP
+   ! CPU PM1/PM2 are now finished; if GPU still has sufficient pending subtiles,
+   ! steal low-density subtiles from the tail before joining GPU and merging delta.
+   if (PM3) then
+   overlap_t_steal=0.0d0
+   steal_vmax_all=0.0
+   if (cube_overlap_should_steal(overlap_handle) /= 0_c_int) then
+      steal_t0=omp_get_wtime()
+      allocate(ptotal(ns3),ttotal(ns3))
+      ptotal=0.0d0
+      ttotal=0.0d0
+      pt=0.0d0
+      !$omp parallel num_threads(nteam) default(shared) &
+      !$omp& private(iteam,steal_it_c,steal_itile_c,steal_claimed,itile,iapm,pm,rho_th,force_th, &
+      !$omp&         steal_f2_pm3,steal_f2_pp,steal_vmax_pm3,steal_vmax_sub) &
+      !$omp& reduction(max:steal_vmax_all) reduction(+:pt)
+      iteam=omp_get_thread_num()+1
+      do
+         steal_claimed=cube_overlap_claim_cpu_subtile(overlap_handle,steal_it_c,steal_itile_c)
+         if (steal_claimed == 0_c_int) exit
+         itile=int(steal_itile_c)
+         iapm=ires(itile)
+         pm%pm_layer=3; pm%iapm=iapm; pm%nwork=nft(iapm)
+         pm%nstart(:)=1-nfb(iapm); pm%nend(:)=nfp(iapm)+nfb(iapm); pm%nend(1)=pm%nend(1)+2
+         pm%tile1(:)=ixyz3(4:6,itile); pm%tile2(:)=ixyz3(4:6,itile); pm%nloop=1; pm%nex=nfb(iapm)+1; pm%nphy=nfp(iapm)
+         pm%gridsize=1./ratio_sf(iapm); pm%tile_shift=0; pm%utile_shift=ixyz3(1:3,itile)-1; pm%m1=1-nfb(iapm)
+         pm%m2=nfp(iapm)+nfb(iapm); pm%nforce=nfp(iapm); pm%m1phi(:)=1-nfb(iapm); pm%m2phi(:)=nfp(iapm)+nfb(iapm)
+         pm%m2phi(1)=pm%m2phi(1)+2; pm%sigv1=sigma_vi; pm%sigv2=sigma_vi
+         pm%nc1(:)=(ixyz3(1:3,itile)-1)*ntt+1; pm%nc2(:)=ixyz3(1:3,itile)*ntt
+         allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
+         allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
+         select case(iapm)
+          case(2)
+            call pm_thread(rho3_2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+          case(3)
+            call pm_thread(rho3_4(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+          case(4)
+            call pm_thread(rho3_6(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+          case(5)
+            call pm_thread(rho3_8(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+         end select
+         deallocate(rho_th,force_th)
+         steal_f2_pp=0.0; steal_vmax_sub=0.0
+         if (do_pp_c /= 0_c_int32_t) call PP_Force(pm,itile,iteam,steal_f2_pp,steal_vmax_sub)
+         steal_vmax_all=max(steal_vmax_all,max(steal_vmax_pm3,steal_vmax_sub))
+         call cube_overlap_report_cpu_steal(overlap_handle,int(steal_it_c-1_c_int,c_int), &
+              real(steal_f2_pm3,c_float),real(steal_f2_pp,c_float))
+      enddo
+      !$omp end parallel
+      deallocate(ptotal,ttotal)
+      overlap_t_steal=omp_get_wtime()-steal_t0
+   endif
+
+   ! CPU PM1/PM2 (and any tail subtile stealing) are now finished; wait for GPU PM3/PP and merge delta.
+   ! This prevents a race between the CPU force updates and GPU increments.
+   call cube_overlap_gpu_finish(overlap_handle,vp,overlap_pm3_f2,overlap_pp_f2,vmax, &
+        overlap_t_pm3,overlap_t_pp,overlap_t_merge,overlap_pt_pm3, &
+        overlap_pt_pp,overlap_team_pp,overlap_wait)
+   vmax=max(vmax,steal_vmax_all)
+   sim%dt_pm3=0.5*sqrt(1. / (sqrt(overlap_pm3_f2)*a_mid*G_grid))
+   if (do_pp_c /= 0_c_int32_t) then
+      f2max=overlap_pp_f2
+      sim%dt_pp=0.05*sqrt(1./(sqrt(f2max)*a_mid*G_grid))
+   else
+      sim%dt_pp=huge(sim%dt_pp)
+   endif
+   if (head .and. cube_diag) write(*,'(A,1X,I0,3(1X,ES24.16E3))') &
+      "CUBE_OVERLAP", istep, worker_anchor, overlap_wait, overlap_t_merge
+   if (head .and. cube_diag) write(*,'(A,1X,I0,1X,ES24.16E3)') &
+      "CUBE_CPU_STEAL", istep, overlap_t_steal
+   tcat(13,istep)=real(overlap_t_pm3)
+   tcat(14,istep)=real(overlap_t_pp)
+   tcat(15,istep)=real(overlap_t_merge)
+   if (head) then
+      print*, 'PM3 [GPU overlap worker]'
+      print*, '  sum of PM3 density', overlap_pt_pm3
+      print*, '  f2max =',overlap_pm3_f2
+      print*, '  real time =',tcat(13,istep),'secs'
+      print*, 'PP [GPU overlap worker]'
+      print*, '  sum of PP count',overlap_pt_pp
+      print*, '  vmax =',vmax
+      print*, '  f2max =',overlap_pp_f2
+      print*, '  total team time =',overlap_team_pp,'secs'
+      print*, '  real time =',tcat(14,istep),'secs'
+      print*, '  overlap join wait =',overlap_wait,'secs'
+      print*, '  overlap CPU delta merge =',tcat(15,istep),'secs'
+      print*, '  overlap CPU steal =',overlap_t_steal,'secs'
+   endif
+   else
+      ! PM3 关闭：不启动/不等待 worker，保留 CPU PM1/PM2 的 vmax，禁用 dt
+      sim%dt_pm3=huge(sim%dt_pm3)
+      sim%dt_pp=huge(sim%dt_pp)
+      overlap_t_steal=0.0d0
+      overlap_t_pm3=0.0d0; overlap_t_pp=0.0d0; overlap_t_merge=0.0d0
+      overlap_pt_pm3=0.0d0; overlap_pt_pp=0.0d0; overlap_team_pp=0.0d0; overlap_wait=0.0d0
+      tcat(13,istep)=0.0; tcat(14,istep)=0.0; tcat(15,istep)=0.0
+   endif
+#else
    if (PM3 .or. PP) then  ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
       napm=0
       do itile=1,ns3 ! count clustering
          nl=(ixyz3(1:3,itile)-1)*ntt+1; nh=ixyz3(1:3,itile)*ntt
-         i1=ixyz3(4,itile); i2=ixyz3(5,itile); i3=ixyz3(6,itile);
+         i1=ixyz3(4,itile); i2=ixyz3(5,itile); i3=ixyz3(6,itile)
          np_phy=sum(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))
          overden_phy=(real(np_phy)/(ntt*np_nc)**3)-1
          npc_max(itile)=maxval(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))/64.
@@ -119,28 +426,18 @@ subroutine kick
             ires(itile)=3
          elseif (npc_max(itile)<320) then
             ires(itile)=4
-            ! elseif (npc_max(itile)<1350) then
-            !    ires(itile)=5
-            !elseif (npc_max(itile)<2000) then
-            !  ires(itile)=5
-            ! else
-            !    ires(itile)=6
          else
             ires(itile)=5
          endif
-         !ires(itile)=4
          napm(ires(itile))=napm(ires(itile))+1
       enddo
       call indexed_sort(ns3,-npc_max,isort)
-      !print*,npc_max
-      ! print*,isort
-      ! print*,npc_max(isort)
    endif  ! ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
    sync all
 
    if (speedtest) then
       allocate(ptotal(ns3),ttotal(ns3)); ptotal=0
-      do iapm=2,6
+      do iapm=2,5
          if (head) print*,'speed test: iapm =',iapm
          !$omp paralleldo num_threads(nteam) schedule(dynamic,1)&
          !$omp& default(shared) private(it,iteam,itile,nl,nh,i1,i2,i3,pm,rho_th,force_th,vmax_team,f2max_team)&
@@ -228,12 +525,9 @@ subroutine kick
             call pm_thread(rho3_6(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
           case(5)
             call pm_thread(rho3_8(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-            !  case(6)
-            !    call pm_thread(rho3_12(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
          endselect
          deallocate(rho_th,force_th)
          f2max=max(f2max,f2max_team); vmax=max(vmax,vmax_team)
-         ! if (image == 6) print*, 'f2max,vmax:', f2max, vmax,iapm,npc_max(itile)
       enddo
       !$omp endparalleldo
       sim%dt_pm3=0.5*sqrt( 1. / (sqrt(f2max)*a_mid*G_grid) )
@@ -244,35 +538,6 @@ subroutine kick
       endif
       deallocate(ptotal,ttotal)
       sync all
-      ! print '( "PM3 node ",I0," vmax=",3(F10.3,:,1X)," f2max=",E8.1 )', image, vmax, f2max
-      ! stop
-
-
-      !       print*,'+++++++++++++++++++++++++++++++++++++++++++++'xx
-      !       print*,'+++++++++++++++++++++++++++++++++++++++++++++'
-      !       print*,'+++++++++++++++++++++++++++++++++++++++++++++'
-      !       print*,'+++++++++++++++++++++++++++++++++++++++++++++'
-      !       print*,sim%timestep
-
-      !       write(str_z,'(f8.1)') Mass_nu
-      !       open(11,file='./delat_tile_'//trim(adjustl(str_z))//'.bin',status='replace',access='stream')
-      !       do itile=1,ngp*nnt
-      !         ! print*,itile
-      !         write(11) rho_std(:,:,itile) ! write layer by layer to avoid bug
-      !       enddo
-      !       close(11)
-      !       open(11,file='./tf2.bin',status='replace',access='stream')
-      !       do itile=1,ngt
-      !         ! print*,itile
-      !         write(11) tf2(:,:,itile) ! write layer by layer to avoid bug
-      !       enddo
-      !       close(11)
-
-
-
-
-      ! stop
-      ! if (maxval(vmax) > 100) error stop 'vmax > 100'
    endif !PM3
 
    sync all
@@ -301,14 +566,11 @@ subroutine kick
          print*,'  sum of PP count',sum(ptotal); print*,'  vmax =',vmax; print*,'  f2max =',f2max
          if(PP_corr .and. Mass_nu > 0) print*,'  PP_corr =',((1-f_nu)**2)
          print*,'  total team time =',sum(ttotal),'secs'; print*,'  real time =',tcat(14,istep),'secs'; print*,''
-         ! do inode=2,nn**3
-         !    print*,'  node',inode; print*,'     vmax =',vmax(:)[inode]; print*,'     f2max =',f2max[inode]
-         ! enddo
       endif
       deallocate(ptotal,ttotal)
       sync all
-      ! print '( "PP node ",I0," vmax=",3(F10.3,:,1X)," f2max=",E8.1 )', image, vmax, f2max
    endif ! PP
+#endif
    sync all
 
    sim%dt_vmax=vbuf*14/maxval(vmax)
@@ -358,18 +620,30 @@ contains
 
 
    pure elemental real function F_ra_inline(r,apm)
+      ! 分段 TSC 力核（Horner 多项式形式，用于 PP 回退区间）
       real,intent(in) :: r,apm
-      real ep
+      real t
       F_ra_inline=0
-      ep=2*r/apm
-      if (apm==0 .or. ep>2) then
+      t=2*r/apm
+      if (apm==0 .or. t>2) then
          F_ra_inline=r**(-2)
-      elseif (ep>1) then
-         F_ra_inline=(1./35./apm**2)*(12*ep**(-2) - 224 + 896*ep - 840*ep**2 + 224*ep**3 + 70*ep**4 - 48*ep**5 + 7*ep**6)
-      elseif (ep>0) then
-         F_ra_inline=(1./35./apm**2)*(224*ep - 224*ep**3 + 70*ep**4 + 48*ep**5 - 21*ep**6)
+      elseif (t>1) then
+         F_ra_inline=(1./35./apm**2)*(((((((7*t-48)*t+70)*t+224)*t-840)*t+896)*t-224)+12/(t*t))
+      elseif (t>0) then
+         F_ra_inline=(1./35./apm**2)*(t*(224+(t*t)*(-224+t*(70+t*(48-21*t)))))
+      end if
+   endfunction
+
+   pure elemental real function F_pp_inline(r,app,apm)
+      ! 粒子对短程 PP 修正力
+      real,intent(in) :: r,app,apm
+      real e,u
+      if (r>app .and. r>0.5*apm .and. r<apm) then
+         e=2*r/apm
+         u=2*(apm-r)/apm
+         F_pp_inline=u**5*(((7*e+22)*e+10)*e+4)/(35*apm*apm*e*e)
       else
-         F_ra_inline=0
+         F_pp_inline=F_ra_inline(r,app)-F_ra_inline(r,apm)
       endif
    endfunction
 
@@ -382,6 +656,10 @@ contains
       integer n_phy_cnt,n_ext_cnt,n_act,n_act_ext
       integer,allocatable :: cell_start(:,:,:),cell_count(:,:,:),cell_offset(:,:,:),p_cell(:,:)
       integer,allocatable :: active_ijk(:,:),active_ext_ijk(:,:)
+#ifdef ZIPV
+      integer,allocatable :: p_ijk_tmp(:,:),p_ijk_phy(:,:)
+      real vreal(3)
+#endif
       integer(8) ip,nzero
       integer(8),allocatable :: ip_tmp(:),ip_local(:)
       real xvec(3),rvec(3),rmag,r2,fpp(3),f1(3),pp_range,pp_range2,f2max_t,vmax_t(:),nbb,mass_scale,v_scale
@@ -405,6 +683,9 @@ contains
       allocate(cell_count(0:npgrid+1,0:npgrid+1,0:npgrid+1))
       allocate(cell_offset(0:npgrid+1,0:npgrid+1,0:npgrid+1))
       allocate(p_cell(3,nptile),xf_tmp(3,nptile),ip_tmp(nptile))
+#ifdef ZIPV
+      allocate(p_ijk_tmp(3,nptile))
+#endif
 
       cell_count=0; ip1=0; n_phy_cnt=0; n_ext_cnt=0
 
@@ -416,6 +697,9 @@ contains
                nzero=idx_b_r(j,k,pm%tile1(1),pm%tile1(2),pm%tile1(3))-sum(rhoc(i:,j,k,pm%tile1(1),pm%tile1(2),pm%tile1(3)))
                do l=1,np
                   ip=nzero+l; ip1=ip1+1; ip_tmp(ip1)=ip
+#ifdef ZIPV
+                  p_ijk_tmp(:,ip1)=[i,j,k]
+#endif
 #ifdef ZIPX
                   xvec=[i,j,k]-1+(int(xp(:,ip)+ishift,izipx)+rshift)*x_resolution
 #else
@@ -463,6 +747,9 @@ contains
       allocate(xf(3,max(1,n_ext_cnt)))
       allocate(af(3,max(1,n_ext_cnt)))
       allocate(ip_local(max(1,n_phy_cnt)))
+#ifdef ZIPV
+      allocate(p_ijk_phy(3,max(1,n_phy_cnt)))
+#endif
       af=0.0
 
       ! Pass 2: prefix sum over fine cells (physical 1..npgrid first, then ghost cells in 0..npgrid+1)
@@ -505,12 +792,18 @@ contains
             xf(:,pos)=xf_tmp(:,l)
             if (pos<=n_phy_cnt) then
                ip_local(pos)=ip_tmp(l)
+#ifdef ZIPV
+               p_ijk_phy(:,pos)=p_ijk_tmp(:,l)
+#endif
             endif
             cell_offset(p_cell(1,l),p_cell(2,l),p_cell(3,l))=pos+1
          endif
       enddo
 
       deallocate(p_cell,cell_offset,xf_tmp,ip_tmp)
+#ifdef ZIPV
+      deallocate(p_ijk_tmp)
+#endif
 
       !self pp
       do i_act=1,n_act
@@ -524,7 +817,7 @@ contains
                r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                if (0.<r2 .and. r2<pp_range2) then
                   rmag=sqrt(r2)
-                  fpp=rvec/rmag*(F_ra_inline(rmag,app)-F_ra_inline(rmag,pp_range))
+                  fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
                   f1=f1+fpp
                   af(:,ip2)=af(:,ip2)-fpp
                endif
@@ -555,7 +848,7 @@ contains
                   r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                   if (r2<pp_range2) then
                      rmag=sqrt(r2)
-                     fpp=rvec/rmag*(F_ra_inline(rmag,app)-F_ra_inline(rmag,pp_range))
+                     fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
                      f1=f1+fpp
                      af(:,ip2)=af(:,ip2)-fpp
                   endif
@@ -577,11 +870,26 @@ contains
          f1=af(:,ip1)*mass_scale
          f2max_t=max(f2max_t,sum(f1**2))
          ip=ip_local(ip1)
+#ifdef ZIPV
+         vreal=tan(pi*real(vp(:,ip))/real(nvbin-1))/(sqrt(pi/2)/(pm%sigv1*vrel_boost))
+         vreal=vreal+f1*v_scale
+         if (allocated(vfield)) then
+            vmax_t=max(vmax_t,abs(vreal+vfield(:,p_ijk_phy(1,ip1),p_ijk_phy(2,ip1),p_ijk_phy(3,ip1), &
+                                               pm%tile1(1),pm%tile1(2),pm%tile1(3))))
+         else
+            vmax_t=max(vmax_t,abs(vreal))
+         endif
+         vp(:,ip)=nint(real(nvbin-1)*atan(sqrt(pi/2)/(pm%sigv2*vrel_boost)*vreal)/pi,kind=izipv)
+#else
          vp(:,ip)=vp(:,ip)+f1*v_scale
          vmax_t=max(vmax_t,abs(vp(:,ip)))
+#endif
       enddo
 
       deallocate(cell_start,cell_count,active_ijk,active_ext_ijk,xf,af,ip_local)
+#ifdef ZIPV
+      deallocate(p_ijk_phy)
+#endif
       ptotal(itile)=ncount
       call system_clock(tteam2,tteam_rate)
       ttotal(itile)=real(tteam2-tteam1)/tteam_rate
@@ -774,7 +1082,9 @@ contains
                            dx(:,1)=(1-l3)**2/2
                            dx(:,3)=l3**2/2
                            dx(:,2)=1-dx(:,1)-dx(:,3)
-                           !vreal=tan(pi*real(vp(:,ip))/real(nvbin-1))/(sqrt(pi/2)/(pm%sigv1*vrel_boost))
+#ifdef ZIPV
+                           vreal=tan(pi*real(vp(:,ip))/real(nvbin-1))/(sqrt(pi/2)/(pm%sigv1*vrel_boost))
+#endif
                            dv=0
                            if (minval(idx0)<0 .or. maxval(idx0)>pm%nforce+1) then
                               print*,'update velocity out of range'
@@ -793,11 +1103,18 @@ contains
                                  enddo
                               enddo
                            enddo
-                           !vreal=vreal+dv*a_mid*dt/6/pi
+#ifdef ZIPV
+                           vreal=vreal+dv*a_mid*dt/6/pi
+                           if (allocated(vfield)) then
+                              vmax_t=max(vmax_t,abs(vreal+vfield(:,i,j,k,ix,iy,iz)))
+                           else
+                              vmax_t=max(vmax_t,abs(vreal))
+                           endif
+                           vp(:,ip)=nint(real(nvbin-1)*atan(sqrt(pi/2)/(pm%sigv2*vrel_boost)*vreal)/pi,kind=izipv)
+#else
                            vp(:,ip)=vp(:,ip)+dv*a_mid*dt/6/pi
-                           !vmax_t=max(vmax_t,abs(vreal+vfield(:,i,j,k,ix,iy,iz)))
                            vmax_t=max(vmax_t,abs(vp(:,ip)))
-                           !vp(:,ip)=nint(real(nvbin-1)*atan(sqrt(pi/2)/(pm%sigv2*vrel_boost)*vreal)/pi,kind=izipv)
+#endif
 
                            ! if ( maxval(vp(:,ip)) > 10000 .or. maxval(vmax_t) > 10000) then
                            !    print*,'update velocity out of range',ix,iy,iz,i,j,k,l,xpos,iapm,vp(:,ip)
