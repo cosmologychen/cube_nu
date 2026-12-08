@@ -52,7 +52,8 @@ power_test.x: $(OBJFILE)
 parameters.o: Makefile basic_functions.f08
 variables.o: parameters.o
 pencil_fft.o: parameters.o
-pencil_fft_global.o: parameters.o
+pencil_fft_c.o: parameters.o
+pencil_fft_global.o: parameters.o pencil_fft_c.o
 cicpower_global.o: ./neutrinos/cicpower_global.f90 variables.o cubefft.o pencil_fft.o pencil_fft_global.o parameters.o
 	$(FC) $(OFLAG) $(JCC_FIX_FLAG) $(OPTIONS) $< -o $@ $(FFTFLAG)
 power_nu.o: ./neutrinos/power_nu.f90 pencil_fft.o cicpower_global.o
@@ -120,12 +121,12 @@ F90_SRC := Green/Green.f90 neutrinos/cicpower_global.f90 neutrinos/power_nu.f90 
            $(wildcard *.f90)
 F90_OBJ := $(addprefix $(B)/,$(notdir $(F90_SRC:.f90=.o)))
 GPU_OBJ := $(B)/pp_force_kernel.o $(B)/pm3_fft_cuda.o \
-           $(B)/cube_overlap_worker.o $(B)/cube_gpu_dims.o
+           $(B)/cube_gpu_worker.o $(B)/cube_gpu_dims.o
 OBJ     := $(F90_OBJ) $(GPU_OBJ)
 
 TARGET := $(B)/main.gpu.x
 
-F90COMPILE = $(FC) $(F90FLAGS) $(JCC_FIX_FLAG) $(FFLAG) $(OPTIONS) -DCUDA -DCUDA_OVERLAP -module $(MOD) -I$(MOD) -c
+F90COMPILE = $(FC) $(F90FLAGS) $(JCC_FIX_FLAG) $(FFLAG) $(OPTIONS) -DCUDA -module $(MOD) -I$(MOD) -c
 
 CUDA_RPATH := -Wl,-rpath,$(CUDA_LIB)
 ifneq ($(CUFFT_LIB),$(CUDA_LIB))
@@ -143,7 +144,8 @@ $(B):
 $(B)/parameters.o: parameters.f90 basic_functions.f08 | $(B)
 	$(F90COMPILE) $< -o $@ $(FFTFLAG)
 $(B)/variables.o: $(B)/parameters.o
-$(B)/pencil_fft.o $(B)/pencil_fft_global.o: $(B)/parameters.o
+$(B)/pencil_fft.o $(B)/pencil_fft_c.o: $(B)/parameters.o
+$(B)/pencil_fft_global.o: $(B)/parameters.o $(B)/pencil_fft_c.o
 $(B)/Green.o: Green/Green.f90 $(B)/parameters.o $(B)/variables.o | $(B)
 	$(F90COMPILE) $< -o $@
 $(B)/cicpower_global.o: neutrinos/cicpower_global.f90 $(B)/variables.o $(B)/cubefft.o \
@@ -184,7 +186,7 @@ $(B)/pm3_fft_cuda.o: pm3_fft_cuda.cu cube_gpu_dims.hpp gpu_budget.hpp \
                      gpu_transport.hpp | $(B)
 	$(NVCC) $(NVCCFLAGS) -DCUDA $(TRANSPORT_FLAG) -I$(CUFFT_INCLUDE) -c $< -o $@
 
-$(B)/cube_overlap_worker.o: cube_overlap_worker.cpp cube_gpu_dims.hpp gpu_budget.hpp \
+$(B)/cube_gpu_worker.o: cube_gpu_worker.cpp cube_gpu_dims.hpp gpu_budget.hpp \
                             gpu_transport.hpp subtile_work_pool.hpp | $(B)
 	$(NVCC) $(NVCCFLAGS) -DCUDA $(TRANSPORT_FLAG) -c $< -o $@
 
@@ -193,7 +195,7 @@ $(B)/cube_gpu_dims.o: cube_gpu_dims.cpp cube_gpu_dims.hpp | $(B)
 
 # ---- 链接（FFTFLAG 里含 -qmkl/-mkl，必须出现在链接行）----
 $(TARGET): $(OBJ) | $(B)
-	$(FC) $(F90FLAGS) $(FFLAG) $(OPTIONS) -DCUDA -DCUDA_OVERLAP $(OBJ) -o $@ \
+	$(FC) $(F90FLAGS) $(FFLAG) $(OPTIONS) -DCUDA $(OBJ) -o $@ \
 	    $(FFTFLAG) -L$(CUDA_LIB) -L$(CUFFT_LIB) $(CUDA_RPATH) -lcudart -lcufft -lstdc++ -lpthread
 
 clean:

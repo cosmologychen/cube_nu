@@ -13,11 +13,15 @@ IC_IMPL ?= original
 ifeq ($(IC_IMPL),original)
 IC_OBJECTS = ic.o parameters.o pencil_fft.o
 else ifeq ($(IC_IMPL),tile_i4)
-IC_OBJECTS = ic_multi.o parameters.o
+IC_OBJECTS = ic_multi.o parameters.o pencil_fft_c.o
 
 # Recompile the tile entry point if the requested noise-mode or lightcone macros may differ.
-ic_multi.o: ic_multi.f90 Makefile parameters.o force_ic_link
+ic_multi.o: ic_multi.f90 Makefile parameters.o pencil_fft_c.o force_ic_link
 	$(FC) $(OFLAG) $(OPTIONS) $(IC_MULTI_OPTIONS) $(FFTFLAG) $< -o $@
+pencil_fft_c.o: ../pencil_fft_c.f90 Makefile parameters.o
+	$(FC) $(OFLAG) $(OPTIONS) $(FFTFLAG) $< -o $@
+pencil_fft_c_r8.o: ../pencil_fft_c.f90 Makefile parameters.o
+	$(FC) $(OFLAG) $(OPTIONS) $(FFTFLAG) -DIC_PENCIL_R8 $< -o $@
 else
 $(error Unsupported IC_IMPL '$(IC_IMPL)'; use original or tile_i4)
 endif
