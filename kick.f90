@@ -297,6 +297,7 @@ contains
       integer,intent(out) :: ires(ns3) ! 各 subtile 的 PM3 网格级别
       real,intent(out) :: npc_max(ns3) ! 各 subtile 内单元最大粒子数除以 64
       integer itile,np_phy,nl(3),nh(3),i1,i2,i3 ! subtile 编号、内部粒子数、网格上下界、所属 tile 的三维坐标
+      integer i,j,k,peak
       real overden_phy ! subtile 内部相对平均粒子数密度的超密度
 
       napm=0
@@ -305,7 +306,17 @@ contains
          i1=ixyz3(4,itile); i2=ixyz3(5,itile); i3=ixyz3(6,itile)
          np_phy=sum(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))
          overden_phy=(real(np_phy)/(ntt*np_nc)**3)-1
-         npc_max(itile)=maxval(rhoc(nl(1):nh(1),nl(2):nh(2),nl(3):nh(3),i1,i2,i3))/64.
+         peak=0
+         do k=nl(3),nh(3)
+            do j=nl(2),nh(2)
+               !$omp simd reduction(max:peak)
+               do i=nl(1),nh(1)
+                  peak=max(peak,rhoc(i,j,k,i1,i2,i3))
+               enddo
+               !$omp end simd
+            enddo
+         enddo
+         npc_max(itile)=peak/64.
          if (npc_max(itile)<24) then
             ires(itile)=2
          elseif (npc_max(itile)<114) then
@@ -665,13 +676,14 @@ contains
       implicit none
       integer,parameter :: nlayer=3 ! thread save for TSC intepolation
       type(type_pm) pm
-      real density(pm%nstart(1):,pm%nstart(2):,pm%nstart(3):)
+      real,contiguous :: density(pm%nstart(1):,pm%nstart(2):,pm%nstart(3):)
       !complex density_k(pm%nwork/2+1,pm%nwork,pm%nwork)
-      real rho_th(1-pm%nex:,1-pm%nex:,1-pm%nex:),force_th(1:,0:,0:,0:)
+      real,contiguous :: rho_th(1-pm%nex:,1-pm%nex:,1-pm%nex:)
+      real,contiguous :: force_th(1:,0:,0:,0:)
       integer(4) itile,iteam,iapm,i_0,j_0,k_0,i_n(4),j_n(4),k_n(4),tteam1,tteam2,tteam_rate
       integer i,j,k,l,np,idx0(ndim,p+1),ilayer,i1,i2,i3,ix,iy,iz,n1(ndim),n2(ndim)
       integer(8) ip,nzero
-      real(8) xpos(ndim),nbb
+      real(8) xpos(ndim),nbb,rho_sum
       real dx(ndim,p+1),l3(ndim),dv(ndim),vreal(ndim),f2max_t,vmax_t(:)
       !equivalence(density,density_k)
 
@@ -691,6 +703,9 @@ contains
                         do i=pm%nc1(1)-pm%nloop,pm%nc2(1)+pm%nloop
                            np=rhoc(i,j,k,ix,iy,iz)
                            nzero=idx_b_r(j,k,ix,iy,iz)-sum(rhoc(i:,j,k,ix,iy,iz))
+#if defined(ZIPX) && !defined(ZIPV)
+                           if (np>0) call pm_cell(pm,i,j,k,nzero,np,rho=rho_th)
+#else
                            do l=1,np
                               ip=nzero+l
 #ifdef ZIPX
@@ -732,6 +747,7 @@ contains
                                  enddo
                               enddo
                            enddo
+#endif
                         enddo
                      enddo
                   enddo
@@ -741,9 +757,20 @@ contains
                n1(:)=pm%nstart+pm%tile_shift*([ix,iy,iz]-1)*pm%nphy
                n2(:)=n1(:)+pm%nwork-1
                !print*,'     to density (',n1(1),':',n2(1),',',n1(2),':',n2(2),',',n1(3),':',n2(3),')'
-               density(n1(1):n2(1),n1(2):n2(2),n1(3):n2(3))=rho_th(pm%m1:pm%m2,pm%m1:pm%m2,pm%m1:pm%m2)*sim%mass_p_cdm
-               ptotal(itile)=ptotal(itile)+sum(1d0*rho_th(1:pm%nphy,1:pm%nphy,1:pm%nphy))
-               pt=pt+sum(1d0*rho_th(1:pm%nphy,1:pm%nphy,1:pm%nphy))
+               rho_sum=0d0
+               do k=pm%m1,pm%m2
+                  do j=pm%m1,pm%m2
+                     !$omp simd reduction(+:rho_sum)
+                     do i=pm%m1,pm%m2
+                        density(n1(1)+i-pm%m1,n1(2)+j-pm%m1,n1(3)+k-pm%m1)=rho_th(i,j,k)*sim%mass_p_cdm
+                        if (i>=1 .and. i<=pm%nphy .and. j>=1 .and. j<=pm%nphy .and. k>=1 .and. k<=pm%nphy) &
+                           rho_sum=rho_sum+real(rho_th(i,j,k),8)
+                     enddo
+                     !$omp end simd
+                  enddo
+               enddo
+               ptotal(itile)=ptotal(itile)+rho_sum
+               pt=pt+rho_sum
             enddo
          enddo
       enddo
@@ -771,8 +798,7 @@ contains
          endselect
          call sfftw_execute(iplan3(iteam,iapm))
       endselect
-      call potential_to_force(force_th,density,pm)
-      f2max_t=maxval(sum(force_th(:,1:pm%nforce,1:pm%nforce,1:pm%nforce)**2,1))
+      call potential_to_force(force_th,density,pm,f2max_t)
       vmax_t=0
 
       nbb = pm%nforce
@@ -787,6 +813,9 @@ contains
                      do i=pm%nc1(1),pm%nc2(1)
                         np=rhoc(i,j,k,ix,iy,iz)
                         nzero=idx_b_r(j,k,ix,iy,iz)-sum(rhoc(i:,j,k,ix,iy,iz))
+#if defined(ZIPX) && !defined(ZIPV)
+                        if (np>0) call pm_cell(pm,i,j,k,nzero,np,force=force_th,vpeak=vmax_t)
+#else
                         do l=1,np ! loop over particle
                            ip=nzero+l
 #ifdef ZIPX
@@ -842,6 +871,7 @@ contains
 #endif
 
                         enddo
+#endif
                      enddo
                   enddo
                enddo
@@ -853,30 +883,215 @@ contains
       ttotal(itile)=real(tteam2-tteam1)/tteam_rate
    endsubroutine pm_thread
 
-   subroutine potential_to_force(force,phi,pm)
+   subroutine potential_to_force(force,phi,pm,f2max_t)
       use omp_lib
       implicit none
       type(type_pm) pm
-      integer i_0,j_0,k_0,i_n(4),j_n(4),k_n(4)
-      real force(1:,0:,0:,0:)
-      real phi(pm%m1phi(1):,pm%m1phi(2):,pm%m1phi(3):)
+      integer i_0,j_0,k_0
+      real fx,fy,fz,f2max_t
+      logical physical_row
+      real force(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1)
+      real phi(pm%m1phi(1):pm%m2phi(1),pm%m1phi(2):pm%m2phi(2),pm%m1phi(3):pm%m2phi(3))
       phi=phi/(real(pm%nwork)**3) ! dividing factor in cubefft
+      f2max_t=0
       !$omp paralleldo num_threads(nnest) default(shared) schedule(dynamic)&
-      !$omp& private(k_0,j_0,i_0,i_n,j_n,k_n)
+      !$omp& private(k_0,j_0,i_0,physical_row) reduction(max:f2max_t)
       do k_0=0,pm%nforce+1
          do j_0=0,pm%nforce+1
+            physical_row=j_0>=1 .and. j_0<=pm%nforce .and. k_0>=1 .and. k_0<=pm%nforce
+            !$omp simd private(fx,fy,fz) reduction(max:f2max_t)
             do i_0=0,pm%nforce+1
-               i_n=i_0+[-2,-1,1,2]
-               j_n=j_0+[-2,-1,1,2]
-               k_n=k_0+[-2,-1,1,2]
-               force(1,i_0,j_0,k_0)=sum(phi(i_n,j_0,k_0)*weight)
-               force(2,i_0,j_0,k_0)=sum(phi(i_0,j_n,k_0)*weight)
-               force(3,i_0,j_0,k_0)=sum(phi(i_0,j_0,k_n)*weight)
+               fx=phi(i_0-2,j_0,k_0)*weight(1)+phi(i_0-1,j_0,k_0)*weight(2) &
+                 +phi(i_0+1,j_0,k_0)*weight(3)+phi(i_0+2,j_0,k_0)*weight(4)
+               fy=phi(i_0,j_0-2,k_0)*weight(1)+phi(i_0,j_0-1,k_0)*weight(2) &
+                 +phi(i_0,j_0+1,k_0)*weight(3)+phi(i_0,j_0+2,k_0)*weight(4)
+               fz=phi(i_0,j_0,k_0-2)*weight(1)+phi(i_0,j_0,k_0-1)*weight(2) &
+                 +phi(i_0,j_0,k_0+1)*weight(3)+phi(i_0,j_0,k_0+2)*weight(4)
+               force(1,i_0,j_0,k_0)=fx
+               force(2,i_0,j_0,k_0)=fy
+               force(3,i_0,j_0,k_0)=fz
+               if (physical_row .and. i_0>=1 .and. i_0<=pm%nforce) f2max_t=max(f2max_t,fx*fx+fy*fy+fz*fz)
             enddo
+            !$omp end simd
          enddo
       enddo
       !$omp endparalleldo
    endsubroutine
+
+#if defined(ZIPX) && !defined(ZIPV)
+   include 'pm32_order.inc'
+
+   subroutine pm_cell(pm,i,j,k,nzero,np,rho,force,vpeak)
+      implicit none
+      type(type_pm),intent(in) :: pm
+      integer,intent(in) :: i,j,k,np
+      integer(8),intent(in) :: nzero
+      ! 连续实参按原存储顺序关联，格号从零开始，力的三分量仍交错存放。
+      real,optional,intent(inout) :: rho(0:(pm%nphy+2*pm%nex)**3-1)
+      real,optional,intent(in) :: force(ndim,0:(pm%nforce+2)**3-1)
+      real,optional,intent(inout) :: vpeak(:)
+      integer,parameter :: w=8
+      integer perm(np),edge(np),s,m,q,d,i1,i2,i3,lo,hi,span,offset,r,nuniq
+      integer center(w,ndim),origin(ndim),cell(w)
+      integer(8) ip(w)
+      real(8) xpos,shift(ndim),frac(w,ndim)
+      real t,wt(w,ndim,3),xy,wt3(w,3,3,3),total,dv(w,ndim),f(ndim)
+      real vel(w,ndim),mx,my,mz
+      logical same
+
+      ! 仅重排本粗格的下标，保留原粒子存储和速度写回位置。
+      if (np>=w) then
+         call pm32_order(nzero,np,pm%pm_layer,perm,edge)
+      else
+         do q=1,np
+            perm(q)=q
+            edge(q)=np
+         enddo
+      endif
+      origin=[i,j,k]-1
+      shift=pm%utile_shift*nfp(pm%iapm)
+      if (present(rho)) then
+         lo=1-pm%nex
+         hi=pm%nphy+pm%nex
+      else
+         origin=origin+pm%tile_shift*(pm%tile1-1)*nt
+         lo=0
+         hi=pm%nforce+1
+         mx=vpeak(1); my=vpeak(2); mz=vpeak(3)
+      endif
+      span=hi-lo+1
+
+      s=1
+      do while (s<=np)
+         ! 长段优先在段内组批，短段拼批后仍按实际三轴中心判断。
+         m=min(w,np-s+1)
+         if (edge(s)-s+1>=w/2) m=min(m,edge(s)-s+1)
+         ip(1:m)=nzero+perm(s:s+m-1)
+         call simd_zipx(w,m,ip,frac)
+         do d=1,ndim
+            !$omp simd private(xpos,t)
+            do q=1,w
+               xpos=origin(d)+frac(q,d)
+               xpos=xpos*ratio_cs/pm%gridsize-shift(d)
+               center(q,d)=floor(xpos)+1
+               t=real(xpos-(center(q,d)-1),4)
+               wt(q,d,1)=(1-t)**2/2
+               wt(q,d,3)=t**2/2
+               wt(q,d,2)=1-wt(q,d,1)-wt(q,d,3)
+            enddo
+            !$omp end simd
+         enddo
+         if (minval(center)<=lo .or. maxval(center)>=hi) then
+            print*,'PM TSC out of range',pm%pm_layer,pm%iapm,i,j,k,lo,hi
+            print*,'ip',ip(1:m),'center',center(1:m,:)
+            error stop
+         endif
+         !$omp simd
+         do q=1,w
+            cell(q)=center(q,1)-lo+span*(center(q,2)-lo+span*(center(q,3)-lo))
+         enddo
+         !$omp end simd
+         same=all(cell==cell(1))
+
+         if (present(rho)) then
+            ! 短批的补位与末粒子同中心，沉积时将其三维权重置零。
+            if (m<w) wt(m+1:w,1,:)=0
+            do i2=1,3
+               do i1=1,3
+                  !$omp simd private(xy)
+                  do q=1,w
+                     xy=wt(q,1,i1)*wt(q,2,i2)
+                     wt3(q,i1,i2,1)=xy*wt(q,3,1)
+                     wt3(q,i1,i2,2)=xy*wt(q,3,2)
+                     wt3(q,i1,i2,3)=xy*wt(q,3,3)
+                  enddo
+                  !$omp end simd
+               enddo
+            enddo
+            if (.not.same) then
+               ! 同中心的贡献先合并。固定偏移下，余下各中心的目标格互异。
+               nuniq=0
+               do q=1,m
+                  do r=1,nuniq
+                     if (cell(r)==cell(q)) exit
+                  enddo
+                  if (r>nuniq) then
+                     nuniq=r
+                     if (r==q) cycle
+                     cell(r)=cell(q)
+                     wt3(r,:,:,:)=wt3(q,:,:,:)
+                  else
+                     wt3(r,:,:,:)=wt3(r,:,:,:)+wt3(q,:,:,:)
+                  endif
+               enddo
+            endif
+            do i3=1,3
+               do i2=1,3
+                  do i1=1,3
+                     offset=i1-2+span*(i2-2+span*(i3-2))
+                     if (same) then
+                        total=0
+                        !$omp simd reduction(+:total)
+                        do q=1,w
+                           total=total+wt3(q,i1,i2,i3)
+                        enddo
+                        !$omp end simd
+                        rho(cell(1)+offset)=rho(cell(1)+offset)+total
+                     else
+                        !$omp simd
+                        do q=1,nuniq
+                           rho(cell(q)+offset)=rho(cell(q)+offset)+wt3(q,i1,i2,i3)
+                        enddo
+                        !$omp end simd
+                     endif
+                  enddo
+               enddo
+            enddo
+         else
+            dv=0
+            do i3=1,3
+               do i2=1,3
+                  do i1=1,3
+                     offset=i1-2+span*(i2-2+span*(i3-2))
+                     if (same) then
+                        f=force(:,cell(1)+offset)
+                        !$omp simd
+                        do q=1,w
+                           dv(q,1)=dv(q,1)+f(1)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                           dv(q,2)=dv(q,2)+f(2)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                           dv(q,3)=dv(q,3)+f(3)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                        enddo
+                        !$omp end simd
+                     else
+                        !$omp simd
+                        do q=1,w
+                           dv(q,1)=dv(q,1)+force(1,cell(q)+offset)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                           dv(q,2)=dv(q,2)+force(2,cell(q)+offset)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                           dv(q,3)=dv(q,3)+force(3,cell(q)+offset)*wt(q,1,i1)*wt(q,2,i2)*wt(q,3,i3)
+                        enddo
+                        !$omp end simd
+                     endif
+                  enddo
+               enddo
+            enddo
+            call simd_load_v(w,m,ip,vel)
+            !$omp simd reduction(max:mx,my,mz)
+            do q=1,w
+               vel(q,1)=vel(q,1)+dv(q,1)*a_mid*dt/6/pi
+               vel(q,2)=vel(q,2)+dv(q,2)*a_mid*dt/6/pi
+               vel(q,3)=vel(q,3)+dv(q,3)*a_mid*dt/6/pi
+               mx=max(mx,abs(vel(q,1)))
+               my=max(my,abs(vel(q,2)))
+               mz=max(mz,abs(vel(q,3)))
+            enddo
+            !$omp end simd
+            call simd_store_v(w,m,ip,vel)
+         endif
+         s=s+m
+      enddo
+      if (present(vpeak)) vpeak=[mx,my,mz]
+   end subroutine pm_cell
+#endif
 
    subroutine indexed_sort(N,ARRIN,INDX)
       implicit none

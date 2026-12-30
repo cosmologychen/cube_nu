@@ -112,6 +112,7 @@ module variables
    type(type_pm) pm
 
 contains
+   include 'simd.inc'
    subroutine buffer_potential(pot,n)
       implicit none
       integer(8) n

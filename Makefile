@@ -50,7 +50,7 @@ power_test.x: $(OBJFILE)
 	$(FC) $(XFLAG) $(OPTIONS) $(OBJFILE) -o $@ $(FFTFLAG)
 
 parameters.o: Makefile basic_functions.f08
-variables.o: parameters.o
+variables.o: parameters.o simd.inc
 pencil_fft.o: parameters.o
 pencil_fft_c.o: parameters.o
 pencil_fft_global.o: parameters.o pencil_fft_c.o
@@ -62,7 +62,7 @@ timestep.o: power_nu.o variables.o
 particle_mesh.o: variables.o pencil_fft.o cubefft.o power_nu.o
 initialize.o: variables.o Green.o cubefft.o pencil_fft.o power_nu.o z_checkpoint.txt z_halofind.txt
 finalize.o: variables.o cubefft.o pencil_fft.o power_nu.o
-kick.o: power_nu.o variables.o cubefft.o pencil_fft.o
+kick.o: kick.f90 pm32_order.inc power_nu.o variables.o cubefft.o pencil_fft.o
 
 main.o: $(filter-out main.o,$(OBJFILE))
 $(filter-out parameters.o variables.o,$(OBJFILE)): variables.o
@@ -143,7 +143,7 @@ $(B):
 # ---- Fortran：依赖顺序沿用主线 Makefile，额外加 initialize 的 z 表依赖 ----
 $(B)/parameters.o: parameters.f90 basic_functions.f08 | $(B)
 	$(F90COMPILE) $< -o $@ $(FFTFLAG)
-$(B)/variables.o: $(B)/parameters.o
+$(B)/variables.o: $(B)/parameters.o simd.inc
 $(B)/pencil_fft.o $(B)/pencil_fft_c.o: $(B)/parameters.o
 $(B)/pencil_fft_global.o: $(B)/parameters.o $(B)/pencil_fft_c.o
 $(B)/Green.o: Green/Green.f90 $(B)/parameters.o $(B)/variables.o | $(B)
@@ -159,7 +159,7 @@ $(B)/particle_mesh.o: $(B)/variables.o $(B)/pencil_fft.o $(B)/cubefft.o $(B)/pow
 $(B)/initialize.o: $(B)/variables.o $(B)/Green.o $(B)/cubefft.o $(B)/pencil_fft.o \
                    $(B)/power_nu.o z_checkpoint.txt z_halofind.txt
 $(B)/finalize.o: $(B)/variables.o $(B)/cubefft.o $(B)/pencil_fft.o $(B)/power_nu.o
-$(B)/kick.o: kick.f90 $(B)/power_nu.o $(B)/variables.o $(B)/cubefft.o \
+$(B)/kick.o: kick.f90 pm32_order.inc $(B)/power_nu.o $(B)/variables.o $(B)/cubefft.o \
              $(B)/pencil_fft.o $(B)/cube_gpu_layout_mod.o | $(B)
 	$(F90COMPILE) $< -o $@ $(FFTFLAG)
 $(B)/cube_gpu_layout_mod.o: cube_gpu_layout_mod.f90 $(B)/parameters.o $(B)/variables.o | $(B)
