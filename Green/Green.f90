@@ -7,6 +7,14 @@ subroutine Green_3D(Gk,nglobal,n1,n2,n3,kshift,apm_soft,apm_range,gridsize)
   integer k1,k2,k3,i1,i2,i3,kshift
   real(8) fftspace(nglobal),kvec(ndim),u2n_2,Dvec(ndim),u2n,ur_cn(ndim),kvec_n(ndim)
   real(8) Uk2_n,kmag_n,y,S_soft,S_range,Rvec_n(ndim)
+  ! S(y)=12*y**(-4)*(2-2*cos(y)-y*sin(y)) 的 R8 三点二次表
+  integer,parameter :: s_lut_n=15999
+  real(8),parameter :: s_lut_y0=0.05d0, s_lut_dy=0.025d0
+  real(8),save :: s_lut(s_lut_n)
+  logical,save :: s_lut_ready=.false.
+  real(8),save :: s_lut_build_time=0d0
+  real(8) :: s_lut_t0, s_lut_y
+  integer :: s_lut_i
   if (head) then
     call system_clock(t1,t_rate)
     print*,'  Green_3D'
@@ -19,6 +27,16 @@ subroutine Green_3D(Gk,nglobal,n1,n2,n3,kshift,apm_soft,apm_range,gridsize)
   endif
   sync all
 
+  if (.not.s_lut_ready) then
+     s_lut_t0=omp_get_wtime()
+     do s_lut_i=1,s_lut_n
+        s_lut_y=s_lut_y0+real(s_lut_i-1,8)*s_lut_dy
+        s_lut(s_lut_i)=S_exact(s_lut_y)
+     enddo
+     s_lut_build_time=omp_get_wtime()-s_lut_t0
+     s_lut_ready=.true.
+     if (head) print '(A,ES14.6,A)','  GREEN_LUT build time =',s_lut_build_time,' secs'
+  endif
   fftspace=2*pi*(1./nglobal)*(mod([(k1,k1=1,nglobal)]+nglobal/2-1,nglobal)-nglobal/2)
   !$omp paralleldo default(shared) schedule(dynamic)&
   !$omp& private(k3,k2,k1,kvec,u2n_2,Dvec,u2n,ur_cn,i3,i2,i1,kvec_n,kmag_n,Uk2_n)&
@@ -47,7 +65,7 @@ subroutine Green_3D(Gk,nglobal,n1,n2,n3,kshift,apm_soft,apm_range,gridsize)
       if (kmag_n==0) then
         S_soft=1
       else
-        S_soft=12*(y**-4)*(2-2*cos(y)-y*sin(y))
+        S_soft=S_lut_eval(y)
       endif
       if (apm_range==0) then
         S_range=0
@@ -55,7 +73,7 @@ subroutine Green_3D(Gk,nglobal,n1,n2,n3,kshift,apm_soft,apm_range,gridsize)
         S_range=1
       else
         y=apm_range*kmag_n/2
-        S_range=12*(y**-4)*(2-2*cos(y)-y*sin(y))
+        S_range=S_lut_eval(y)
       endif
       Rvec_n=kvec_n*(S_soft**2-S_range**2)/kmag_n**2
       ur_cn=ur_cn+Uk2_n*Rvec_n
@@ -77,6 +95,35 @@ subroutine Green_3D(Gk,nglobal,n1,n2,n3,kshift,apm_soft,apm_range,gridsize)
     print*,''
   endif
   sync all
+
+contains
+
+  pure real(8) function S_exact(y)
+    implicit none
+    real(8),intent(in) :: y
+    S_exact=12*(y**-4)*(2-2*cos(y)-y*sin(y))
+  endfunction S_exact
+
+  real(8) function S_lut_eval(y)
+    implicit none
+    real(8),intent(in) :: y
+    real(8) :: t, x, w0, w1, w2
+    integer :: k
+    if (y<s_lut_y0 .or. y>400.0d0) then
+       S_lut_eval=S_exact(y)
+       return
+    endif
+    t=(y-s_lut_y0)/s_lut_dy
+    k=nint(t)+1
+    if (k<2) k=2
+    if (k>s_lut_n-1) k=s_lut_n-1
+    x=t-dble(k-1)
+    w0=0.5d0*x*(x-1d0)
+    w1=1d0-x*x
+    w2=0.5d0*x*(x+1d0)
+    S_lut_eval=w0*s_lut(k-1)+w1*s_lut(k)+w2*s_lut(k+1)
+  endfunction S_lut_eval
+
 endsubroutine
 
 subroutine Green_3D_iso(Gk,nglobal,n1,n2,n3,apm_soft,apm_range,gridsize)

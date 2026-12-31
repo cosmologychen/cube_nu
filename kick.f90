@@ -23,6 +23,13 @@ subroutine kick
    real(8),allocatable :: ptotal(:),ttotal(:)
    real(8) pt
    real npc_max(ns3) ! 各 subtile 内单元最大粒子数除以 64，用于分级
+   ! PP 的 K(q)=F_pp(sqrt(q))/sqrt(q) R4 三点二次表（q=r^2，按 iapm 与近/远场分段）
+   integer,parameter :: pp_lut_n=8192
+   real(4),parameter :: pp_lut_qlo=0.00390625
+   real(4),allocatable :: pp_lut(:,:,:)
+   real(8) pp_lut_t0,pp_lut_t1,pp_lut_build_time
+   integer pp_iapm,pp_seg,pp_j
+   real pp_a,pp_q0,pp_q1,pp_dq,pp_q,pp_r
 #ifdef CUDA
    type(c_ptr) :: gpu_handle ! 本次 kick 的 GPU worker 句柄
    real :: steal_vmax_all(3) ! CPU 接手的 subtile 中，各方向速度绝对值的最大值
@@ -222,6 +229,28 @@ subroutine kick
    if (PP) then ! =====================================================
       if (head) print*,'PP'
       call tic(14)
+      pp_lut_t0=omp_get_wtime()
+      allocate(pp_lut(pp_lut_n,2,7))
+      do pp_iapm=1,7
+         pp_a=apm3(pp_iapm)
+         do pp_seg=1,2
+            if (pp_seg==1) then
+               pp_q0=pp_lut_qlo
+               pp_q1=0.25*pp_a*pp_a
+            else
+               pp_q0=0.25*pp_a*pp_a
+               pp_q1=pp_a*pp_a
+            endif
+            pp_dq=(pp_q1-pp_q0)/real(pp_lut_n-1,4)
+            do pp_j=1,pp_lut_n
+               pp_q=pp_q0+real(pp_j-1,4)*pp_dq
+               pp_r=sqrt(pp_q)
+               pp_lut(pp_j,pp_seg,pp_iapm)=F_pp_inline(pp_r,app,pp_a)/pp_r
+            enddo
+         enddo
+      enddo
+      pp_lut_t1=omp_get_wtime()
+      pp_lut_build_time=pp_lut_t1-pp_lut_t0
       allocate(ptotal(ns3),ttotal(ns3))
       vmax=0; f2max=0; pt=0
       !$omp paralleldo num_threads(ncore) schedule(dynamic,1)&
@@ -238,11 +267,13 @@ subroutine kick
       enddo
       !$omp endparalleldo
       sim%dt_pp=0.05*sqrt( 1. / (sqrt(f2max)*a_mid*G_grid) )
+      deallocate(pp_lut)
       call toc(14)
       if (head) then
          print*,'  sum of PP count',sum(ptotal); print*,'  vmax =',vmax; print*,'  f2max =',f2max
          if(PP_corr .and. Mass_nu > 0) print*,'  PP_corr =',((1-f_nu)**2)
          print*,'  total team time =',sum(ttotal),'secs'; print*,'  real time =',tcat(14,istep),'secs'; print*,''
+         print '(A,ES14.6,A)','  PP LUT build time =',pp_lut_build_time,' secs'
       endif
       deallocate(ptotal,ttotal)
       sync all
@@ -419,6 +450,38 @@ contains
       endif
    endfunction
 
+   real function F_pp_lut(r2,app,apm,iapm)
+      ! 返回 K(q)；q<=qlo 时退回原式，其余按 q 三点二次插值（R4 表）
+      implicit none
+      real(4),intent(in) :: r2,app,apm
+      integer,intent(in) :: iapm
+      real(4) :: ql,qh,dq,t,x,w0,w1,w2
+      integer :: k,seg
+      if (r2 <= pp_lut_qlo) then
+         F_pp_lut=F_pp_inline(sqrt(r2),app,apm)/sqrt(r2)
+         return
+      endif
+      ql=pp_lut_qlo
+      qh=apm*apm
+      seg=2
+      if (r2 <= 0.25*apm*apm) then
+         seg=1
+         qh=0.25*apm*apm
+      else
+         ql=0.25*apm*apm
+      endif
+      dq=(qh-ql)/real(pp_lut_n-1,4)
+      t=(r2-ql)/dq
+      k=int(t+0.5)+1
+      if (k<2) k=2
+      if (k>pp_lut_n-1) k=pp_lut_n-1
+      x=t-real(k-1,4)
+      w0=0.5*x*(x-1)
+      w1=1-x*x
+      w2=0.5*x*(x+1)
+      F_pp_lut=w0*pp_lut(k-1,seg,iapm)+w1*pp_lut(k,seg,iapm)+w2*pp_lut(k+1,seg,iapm)
+   endfunction F_pp_lut
+
    subroutine PP_Force(pm,itile,iteam,f2max_t,vmax_t)
       use omp_lib
       implicit none
@@ -588,8 +651,12 @@ contains
                rvec=xf(:,ip2)-xf(:,ip1)
                r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                if (0.<r2 .and. r2<pp_range2) then
-                  rmag=sqrt(r2)
-                  fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
+                  if (r2 <= pp_lut_qlo) then
+                     rmag=sqrt(r2)
+                     fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
+                  else
+                     fpp=rvec*F_pp_lut(r2,app,pp_range,iapm)
+                  endif
                   f1=f1+fpp
                   af(:,ip2)=af(:,ip2)-fpp
                endif
@@ -619,8 +686,12 @@ contains
                   rvec=xf(:,ip2)-xf(:,ip1)
                   r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                   if (r2<pp_range2) then
-                     rmag=sqrt(r2)
-                     fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
+                     if (r2 <= pp_lut_qlo) then
+                        rmag=sqrt(r2)
+                        fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
+                     else
+                        fpp=rvec*F_pp_lut(r2,app,pp_range,iapm)
+                     endif
                      f1=f1+fpp
                      af(:,ip2)=af(:,ip2)-fpp
                   endif
