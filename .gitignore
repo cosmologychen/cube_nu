@@ -34,3 +34,7 @@ log/
 *.o
 *.x
 *.mod
+
+# Temporary local analysis/input files
+LUT_DESIGN.md
+neutrinos/s_a_tau_H.txt

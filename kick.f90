@@ -23,18 +23,19 @@ subroutine kick
    real(8),allocatable :: ptotal(:),ttotal(:)
    real(8) pt
    real npc_max(ns3) ! 各 subtile 内单元最大粒子数除以 64，用于分级
-   ! PP 的 K(q)=F_pp(sqrt(q))/sqrt(q) R4 三点二次表（q=r^2，按 iapm 与近/远场分段）
-   integer,parameter :: pp_lut_n=8192
-   real(4),parameter :: pp_lut_qlo=0.00390625
-   real(4),allocatable :: pp_lut(:,:,:)
-   real(8) pp_lut_t0,pp_lut_t1,pp_lut_build_time
-   integer pp_iapm,pp_seg,pp_j
-   real pp_a,pp_q0,pp_q1,pp_dq,pp_q,pp_r
+   ! PP shared physical-r2 lookup table. Both paths use this same table.
+   integer,parameter :: pp_r2_lut_n=262144
+   integer(8),parameter :: pp_hcoord=131072_8
+   integer(8),parameter :: pp_r2_num=49_8, pp_r2_den=4_8
+   integer(8),parameter :: pp_h2=pp_hcoord*pp_hcoord
+   real,allocatable :: pp_r2_lut(:,:)
+   integer :: pp_lut_i,pp_lut_j
+   real(8) :: pp_lut_r2,pp_lut_r,pp_lut_k,pp_lut_dr2
+   integer(8) :: pp_lut_scaled,pp_lut_base,pp_lut_rem,pp_lut_den
 #ifdef CUDA
    type(c_ptr) :: gpu_handle ! 本次 kick 的 GPU worker 句柄
    real :: steal_vmax_all(3) ! CPU 接手的 subtile 中，各方向速度绝对值的最大值
 #endif
-
    real rho_std(ngp*nnt,ngp*nnt,ngp*nnt)
    real rho_fin(ngp*nnt*nns,ngp*nnt*nns,ngp*nnt*nns)
 
@@ -229,28 +230,21 @@ subroutine kick
    if (PP) then ! =====================================================
       if (head) print*,'PP'
       call tic(14)
-      pp_lut_t0=omp_get_wtime()
-      allocate(pp_lut(pp_lut_n,2,7))
-      do pp_iapm=1,7
-         pp_a=apm3(pp_iapm)
-         do pp_seg=1,2
-            if (pp_seg==1) then
-               pp_q0=pp_lut_qlo
-               pp_q1=0.25*pp_a*pp_a
-            else
-               pp_q0=0.25*pp_a*pp_a
-               pp_q1=pp_a*pp_a
+      ! Build one table uniformly in physical r2. sqrt is used only here, outside pair loops.
+      allocate(pp_r2_lut(pp_r2_lut_n+2,7))
+      pp_lut_dr2=real(pp_r2_num,8)/(real(pp_r2_den,8)*real(pp_r2_lut_n,8))
+      pp_r2_lut=0.0
+      do pp_lut_i=1,7
+         do pp_lut_j=2,pp_r2_lut_n+1
+            pp_lut_r2=real(pp_lut_j-1,8)*pp_lut_dr2
+            if (pp_lut_r2 < real(apm3(pp_lut_i),8)**2) then
+               pp_lut_r=sqrt(pp_lut_r2)
+               pp_lut_k=real(F_pp_inline(real(pp_lut_r),app,apm3(pp_lut_i)),8)/pp_lut_r
+               pp_r2_lut(pp_lut_j,pp_lut_i)=real(pp_lut_k,4)
             endif
-            pp_dq=(pp_q1-pp_q0)/real(pp_lut_n-1,4)
-            do pp_j=1,pp_lut_n
-               pp_q=pp_q0+real(pp_j-1,4)*pp_dq
-               pp_r=sqrt(pp_q)
-               pp_lut(pp_j,pp_seg,pp_iapm)=F_pp_inline(pp_r,app,pp_a)/pp_r
-            enddo
          enddo
+         pp_r2_lut(1,pp_lut_i)=pp_r2_lut(2,pp_lut_i)
       enddo
-      pp_lut_t1=omp_get_wtime()
-      pp_lut_build_time=pp_lut_t1-pp_lut_t0
       allocate(ptotal(ns3),ttotal(ns3))
       vmax=0; f2max=0; pt=0
       !$omp paralleldo num_threads(ncore) schedule(dynamic,1)&
@@ -267,13 +261,12 @@ subroutine kick
       enddo
       !$omp endparalleldo
       sim%dt_pp=0.05*sqrt( 1. / (sqrt(f2max)*a_mid*G_grid) )
-      deallocate(pp_lut)
+      deallocate(pp_r2_lut)
       call toc(14)
       if (head) then
          print*,'  sum of PP count',sum(ptotal); print*,'  vmax =',vmax; print*,'  f2max =',f2max
          if(PP_corr .and. Mass_nu > 0) print*,'  PP_corr =',((1-f_nu)**2)
          print*,'  total team time =',sum(ttotal),'secs'; print*,'  real time =',tcat(14,istep),'secs'; print*,''
-         print '(A,ES14.6,A)','  PP LUT build time =',pp_lut_build_time,' secs'
       endif
       deallocate(ptotal,ttotal)
       sync all
@@ -450,38 +443,6 @@ contains
       endif
    endfunction
 
-   real function F_pp_lut(r2,app,apm,iapm)
-      ! 返回 K(q)；q<=qlo 时退回原式，其余按 q 三点二次插值（R4 表）
-      implicit none
-      real(4),intent(in) :: r2,app,apm
-      integer,intent(in) :: iapm
-      real(4) :: ql,qh,dq,t,x,w0,w1,w2
-      integer :: k,seg
-      if (r2 <= pp_lut_qlo) then
-         F_pp_lut=F_pp_inline(sqrt(r2),app,apm)/sqrt(r2)
-         return
-      endif
-      ql=pp_lut_qlo
-      qh=apm*apm
-      seg=2
-      if (r2 <= 0.25*apm*apm) then
-         seg=1
-         qh=0.25*apm*apm
-      else
-         ql=0.25*apm*apm
-      endif
-      dq=(qh-ql)/real(pp_lut_n-1,4)
-      t=(r2-ql)/dq
-      k=int(t+0.5)+1
-      if (k<2) k=2
-      if (k>pp_lut_n-1) k=pp_lut_n-1
-      x=t-real(k-1,4)
-      w0=0.5*x*(x-1)
-      w1=1-x*x
-      w2=0.5*x*(x+1)
-      F_pp_lut=w0*pp_lut(k-1,seg,iapm)+w1*pp_lut(k,seg,iapm)+w2*pp_lut(k+1,seg,iapm)
-   endfunction F_pp_lut
-
    subroutine PP_Force(pm,itile,iteam,f2max_t,vmax_t)
       use omp_lib
       implicit none
@@ -496,9 +457,18 @@ contains
       real vreal(3)
 #endif
       integer(8) ip,nzero
+      integer(8),parameter :: hcoord=2_8*65536_8
+      integer(8) coord2(3),grid2(3),qfloor,dcoord(3),d2,cutoff2
+      integer d
+      integer cellijk(3)
       integer(8),allocatable :: ip_tmp(:),ip_local(:)
       real xvec(3),rvec(3),rmag,r2,fpp(3),f1(3),pp_range,pp_range2,f2max_t,vmax_t(:),nbb,mass_scale,v_scale
-      real,allocatable :: xf_tmp(:,:),xf(:,:),af(:,:)
+#ifdef ZIPX
+      integer(4),allocatable :: xcode_tmp(:,:),xcode(:,:)
+#else
+      real,allocatable :: xf_tmp(:,:),xf(:,:)
+#endif
+      real,allocatable :: af(:,:)
 
       call system_clock(tteam1,tteam_rate)
       iapm=pm%iapm
@@ -517,7 +487,12 @@ contains
       allocate(cell_start(0:npgrid+1,0:npgrid+1,0:npgrid+1))
       allocate(cell_count(0:npgrid+1,0:npgrid+1,0:npgrid+1))
       allocate(cell_offset(0:npgrid+1,0:npgrid+1,0:npgrid+1))
-      allocate(p_cell(3,nptile),xf_tmp(3,nptile),ip_tmp(nptile))
+      allocate(p_cell(3,nptile),ip_tmp(nptile))
+#ifdef ZIPX
+      allocate(xcode_tmp(3,nptile))
+#else
+      allocate(xf_tmp(3,nptile))
+#endif
 #ifdef ZIPV
       allocate(p_ijk_tmp(3,nptile))
 #endif
@@ -536,26 +511,41 @@ contains
                   p_ijk_tmp(:,ip1)=[i,j,k]
 #endif
 #ifdef ZIPX
-                  xvec=[i,j,k]-1+(int(xp(:,ip)+ishift,izipx)+rshift)*x_resolution
+                  cellijk=[i,j,k]
+                  do d=1,3
+                     coord2(d)=(int(cellijk(d)-1,8)*hcoord + &
+                        2_8*int(iand(int(xp(d,ip),4),65535),8) + 1_8)*ratio_cs
+#ifdef PP_INTEGER_CHECK
+                     if (abs(coord2(d))>int(huge(0_4),8)) error stop 'PP integer coordinate overflow'
+#endif
+                     xcode_tmp(d,ip1)=int(coord2(d),4)
+                     grid2(d)=((int(cellijk(d)-1,8)*hcoord + &
+                        2_8*int(iand(int(xp(d,ip),4),65535),8) + 1_8)*rcp) - &
+                        hcoord*int(pm%utile_shift(d)*ntt*rcp,8)
+                     qfloor=grid2(d)/hcoord
+                     if (grid2(d)<0_8 .and. modulo(grid2(d),hcoord)/=0_8) qfloor=qfloor-1_8
+                     idx(d)=int(qfloor)+1
+                  enddo
 #else
                   xvec = xp(:,ip)/ratio_cs - (pm%tile1(:)-1)*nt
-#endif
                   xf_tmp(:,ip1)=xvec*ratio_cs
                   xvec = rcp*(xvec-pm%utile_shift*ntt)
-#ifndef ZIPX
                   if ( xvec(1) == nbb ) xvec(1)= 1-rcp
                   if ( xvec(2) == nbb ) xvec(2)= 1-rcp
                   if ( xvec(3) == nbb ) xvec(3)= 1-rcp
-#endif
                   idx=floor(xvec)+1
+#endif
                   if (minval(idx)<1-rcp .or. maxval(idx)>npgrid+rcp) then
                      print*,ip,'out of bound',1-rcp,npgrid+rcp,npgrid,nbb
                      print*,ip,'ijk',i,j,k
                      print*,ip,'xp',xp(:,ip)
-                     print*,ip,'xvec',xp(:,ip)/ratio_cs - (pm%tile1(:)-1)*nt
+#ifdef ZIPX
+                     print*,ip,'xcode',xcode_tmp(:,ip1)
+                     print*,ip,'grid2',grid2
+#else
+                     print*,ip,'xvec',xvec
                      print*,ip,'xf',xf_tmp(:,ip1)
-                     print*,ip,'xfg',xp(:,ip)/ratio_cs - (pm%tile1(:)-1)*nt-pm%utile_shift*ntt
-                     print*,ip,'xff',xvec
+#endif
                      print*,ip,'idx',idx
                      print*,ip,'tile',pm%tile1,pm%utile_shift
                      print*,ip,'nc1',pm%nc1
@@ -579,7 +569,11 @@ contains
 
       allocate(active_ijk(3,max(1,n_phy_cnt)))
       allocate(active_ext_ijk(3,max(1,n_ext_cnt)))
+#ifdef ZIPX
+      allocate(xcode(3,max(1,n_ext_cnt)))
+#else
       allocate(xf(3,max(1,n_ext_cnt)))
+#endif
       allocate(af(3,max(1,n_ext_cnt)))
       allocate(ip_local(max(1,n_phy_cnt)))
 #ifdef ZIPV
@@ -624,7 +618,11 @@ contains
       do l=1,ip1
          if (p_cell(1,l)/=-999) then
             pos=cell_offset(p_cell(1,l),p_cell(2,l),p_cell(3,l))
+#ifdef ZIPX
+            xcode(:,pos)=xcode_tmp(:,l)
+#else
             xf(:,pos)=xf_tmp(:,l)
+#endif
             if (pos<=n_phy_cnt) then
                ip_local(pos)=ip_tmp(l)
 #ifdef ZIPV
@@ -635,7 +633,12 @@ contains
          endif
       enddo
 
-      deallocate(p_cell,cell_offset,xf_tmp,ip_tmp)
+      deallocate(p_cell,cell_offset,ip_tmp)
+#ifdef ZIPX
+      deallocate(xcode_tmp)
+#else
+      deallocate(xf_tmp)
+#endif
 #ifdef ZIPV
       deallocate(p_ijk_tmp)
 #endif
@@ -648,18 +651,37 @@ contains
          do ip1=s1,e1-1
             f1=af(:,ip1)
             do ip2=ip1+1,e1
-               rvec=xf(:,ip2)-xf(:,ip1)
-               r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
-               if (0.<r2 .and. r2<pp_range2) then
-                  if (r2 <= pp_lut_qlo) then
-                     rmag=sqrt(r2)
-                     fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
-                  else
-                     fpp=rvec*F_pp_lut(r2,app,pp_range,iapm)
-                  endif
+#ifdef ZIPX
+               do d=1,3
+                  dcoord(d)=int(xcode(d,ip2),8)-int(xcode(d,ip1),8)
+               enddo
+               d2=dcoord(1)*dcoord(1)+dcoord(2)*dcoord(2)+dcoord(3)*dcoord(3)
+               cutoff2=(pp_r2_num*pp_h2)/(pp_r2_den*int(rcp,8)*int(rcp,8))
+               if (0_8<d2 .and. d2<cutoff2) then
+                  pp_lut_den=pp_h2*pp_r2_num
+                  pp_lut_scaled=d2*int(pp_r2_lut_n,8)*pp_r2_den
+                  pp_lut_base=pp_lut_scaled/pp_lut_den
+                  pp_lut_rem=pp_lut_scaled-pp_lut_base*pp_lut_den
+                  pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_base)
+                  fpp=real(dcoord,4)/real(pp_hcoord,4) * &
+                       (pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
+                       real(pp_lut_rem,4)/real(pp_lut_den,4))
                   f1=f1+fpp
                   af(:,ip2)=af(:,ip2)-fpp
                endif
+#else
+               rvec=xf(:,ip2)-xf(:,ip1)
+               r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
+               if (0.<r2 .and. r2<pp_range2) then
+                  pp_lut_scaled=int(real(r2,8)/pp_lut_dr2,8)
+                  pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_scaled)
+                  pp_lut_rem=0_8
+                  fpp=rvec*(pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
+                       real(r2-real(pp_lut_base,4)*real(pp_lut_dr2,4),4)/real(pp_lut_dr2,4))
+                  f1=f1+fpp
+                  af(:,ip2)=af(:,ip2)-fpp
+               endif
+#endif
             enddo
             af(:,ip1)=f1
          enddo
@@ -683,18 +705,37 @@ contains
             do ip1=s1,e1
                f1=af(:,ip1)
                do ip2=s2,e2
-                  rvec=xf(:,ip2)-xf(:,ip1)
-                  r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
-                  if (r2<pp_range2) then
-                     if (r2 <= pp_lut_qlo) then
-                        rmag=sqrt(r2)
-                        fpp=rvec/rmag*F_pp_inline(rmag,app,pp_range)
-                     else
-                        fpp=rvec*F_pp_lut(r2,app,pp_range,iapm)
-                     endif
+#ifdef ZIPX
+                  do d=1,3
+                     dcoord(d)=int(xcode(d,ip2),8)-int(xcode(d,ip1),8)
+                  enddo
+                  d2=dcoord(1)*dcoord(1)+dcoord(2)*dcoord(2)+dcoord(3)*dcoord(3)
+                  cutoff2=(pp_r2_num*pp_h2)/(pp_r2_den*int(rcp,8)*int(rcp,8))
+                  if (0_8<d2 .and. d2<cutoff2) then
+                     pp_lut_den=pp_h2*pp_r2_num
+                     pp_lut_scaled=d2*int(pp_r2_lut_n,8)*pp_r2_den
+                     pp_lut_base=pp_lut_scaled/pp_lut_den
+                     pp_lut_rem=pp_lut_scaled-pp_lut_base*pp_lut_den
+                     pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_base)
+                     fpp=real(dcoord,4)/real(pp_hcoord,4) * &
+                          (pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
+                          real(pp_lut_rem,4)/real(pp_lut_den,4))
                      f1=f1+fpp
                      af(:,ip2)=af(:,ip2)-fpp
                   endif
+#else
+                  rvec=xf(:,ip2)-xf(:,ip1)
+                  r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
+                  if (r2<pp_range2) then
+                     pp_lut_scaled=int(real(r2,8)/pp_lut_dr2,8)
+                     pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_scaled)
+                     pp_lut_rem=0_8
+                     fpp=rvec*(pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
+                          real(r2-real(pp_lut_base,4)*real(pp_lut_dr2,4),4)/real(pp_lut_dr2,4))
+                     f1=f1+fpp
+                     af(:,ip2)=af(:,ip2)-fpp
+                  endif
+#endif
                enddo
                af(:,ip1)=f1
             enddo
@@ -729,7 +770,12 @@ contains
 #endif
       enddo
 
-      deallocate(cell_start,cell_count,active_ijk,active_ext_ijk,xf,af,ip_local)
+      deallocate(cell_start,cell_count,active_ijk,active_ext_ijk,af,ip_local)
+#ifdef ZIPX
+      deallocate(xcode)
+#else
+      deallocate(xf)
+#endif
 #ifdef ZIPV
       deallocate(p_ijk_phy)
 #endif
