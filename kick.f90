@@ -31,7 +31,6 @@ subroutine kick
    real,allocatable :: pp_r2_lut(:,:)
    integer :: pp_lut_i,pp_lut_j
    real(8) :: pp_lut_r2,pp_lut_r,pp_lut_k,pp_lut_dr2
-   integer(8) :: pp_lut_scaled,pp_lut_base,pp_lut_rem,pp_lut_den
 #ifdef CUDA
    type(c_ptr) :: gpu_handle ! 本次 kick 的 GPU worker 句柄
    real :: steal_vmax_all(3) ! CPU 接手的 subtile 中，各方向速度绝对值的最大值
@@ -458,11 +457,12 @@ contains
 #endif
       integer(8) ip,nzero
       integer(8),parameter :: hcoord=2_8*65536_8
-      integer(8) coord2(3),grid2(3),qfloor,dcoord(3),d2,cutoff2
+      integer(8) coord2(3),grid2(3),qfloor,dcoord(3),d2,cutoff2,l_lut_base
       integer d
       integer cellijk(3)
       integer(8),allocatable :: ip_tmp(:),ip_local(:)
-      real xvec(3),rvec(3),rmag,r2,fpp(3),f1(3),pp_range,pp_range2,f2max_t,vmax_t(:),nbb,mass_scale,v_scale
+      real xvec(3),rvec(3),rmag,r2,fpp(3),f1(3),pp_range,pp_range2,f2max_t,vmax_t(:),nbb,mass_scale,v_scale,inv_hcoord
+      real(8) :: inv_dr2,inv_dindex,idxd
 #ifdef ZIPX
       integer(4),allocatable :: xcode_tmp(:,:),xcode(:,:)
 #else
@@ -474,6 +474,10 @@ contains
       iapm=pm%iapm
       pp_range=apm3(iapm); pp_range2=pp_range**2; rcp=ratio_sf(iapm); npgrid=ntt*rcp
       f2max_t=0; vmax_t=0; nbb = npgrid+rcp
+      inv_hcoord=1./real(pp_hcoord,4)
+      inv_dr2=1.0d0/pp_lut_dr2
+      inv_dindex=inv_dr2/real(pp_h2,8)
+      cutoff2=(pp_r2_num*pp_h2)/(pp_r2_den*int(rcp,8)**2)
 
       nptile=sum(rhoc(pm%nc1(1)-1:pm%nc2(1)+1,pm%nc1(2)-1:pm%nc2(2)+1,pm%nc1(3)-1:pm%nc2(3)+1, &
                       pm%tile1(1),pm%tile1(2),pm%tile1(3)))
@@ -656,16 +660,12 @@ contains
                   dcoord(d)=int(xcode(d,ip2),8)-int(xcode(d,ip1),8)
                enddo
                d2=dcoord(1)*dcoord(1)+dcoord(2)*dcoord(2)+dcoord(3)*dcoord(3)
-               cutoff2=(pp_r2_num*pp_h2)/(pp_r2_den*int(rcp,8)*int(rcp,8))
                if (0_8<d2 .and. d2<cutoff2) then
-                  pp_lut_den=pp_h2*pp_r2_num
-                  pp_lut_scaled=d2*int(pp_r2_lut_n,8)*pp_r2_den
-                  pp_lut_base=pp_lut_scaled/pp_lut_den
-                  pp_lut_rem=pp_lut_scaled-pp_lut_base*pp_lut_den
-                  pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_base)
-                  fpp=real(dcoord,4)/real(pp_hcoord,4) * &
-                       (pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
-                       real(pp_lut_rem,4)/real(pp_lut_den,4))
+                  idxd=real(d2,8)*inv_dindex
+                  l_lut_base=min(int(pp_r2_lut_n-1,8),int(idxd,8))
+                  fpp=real(dcoord,4)*inv_hcoord * &
+                       (pp_r2_lut(l_lut_base+1,iapm)+(pp_r2_lut(l_lut_base+2,iapm)-pp_r2_lut(l_lut_base+1,iapm))* &
+                       real(idxd-real(l_lut_base,8),4))
                   f1=f1+fpp
                   af(:,ip2)=af(:,ip2)-fpp
                endif
@@ -673,11 +673,10 @@ contains
                rvec=xf(:,ip2)-xf(:,ip1)
                r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                if (0.<r2 .and. r2<pp_range2) then
-                  pp_lut_scaled=int(real(r2,8)/pp_lut_dr2,8)
-                  pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_scaled)
-                  pp_lut_rem=0_8
-                  fpp=rvec*(pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
-                       real(r2-real(pp_lut_base,4)*real(pp_lut_dr2,4),4)/real(pp_lut_dr2,4))
+                  idxd=real(r2,8)*inv_dr2
+                  l_lut_base=min(int(pp_r2_lut_n-1,8),int(idxd,8))
+                  fpp=rvec*(pp_r2_lut(l_lut_base+1,iapm)+(pp_r2_lut(l_lut_base+2,iapm)-pp_r2_lut(l_lut_base+1,iapm))* &
+                       real(idxd-real(l_lut_base,8),4))
                   f1=f1+fpp
                   af(:,ip2)=af(:,ip2)-fpp
                endif
@@ -710,16 +709,12 @@ contains
                      dcoord(d)=int(xcode(d,ip2),8)-int(xcode(d,ip1),8)
                   enddo
                   d2=dcoord(1)*dcoord(1)+dcoord(2)*dcoord(2)+dcoord(3)*dcoord(3)
-                  cutoff2=(pp_r2_num*pp_h2)/(pp_r2_den*int(rcp,8)*int(rcp,8))
                   if (0_8<d2 .and. d2<cutoff2) then
-                     pp_lut_den=pp_h2*pp_r2_num
-                     pp_lut_scaled=d2*int(pp_r2_lut_n,8)*pp_r2_den
-                     pp_lut_base=pp_lut_scaled/pp_lut_den
-                     pp_lut_rem=pp_lut_scaled-pp_lut_base*pp_lut_den
-                     pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_base)
-                     fpp=real(dcoord,4)/real(pp_hcoord,4) * &
-                          (pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
-                          real(pp_lut_rem,4)/real(pp_lut_den,4))
+                     idxd=real(d2,8)*inv_dindex
+                     l_lut_base=min(int(pp_r2_lut_n-1,8),int(idxd,8))
+                     fpp=real(dcoord,4)*inv_hcoord * &
+                          (pp_r2_lut(l_lut_base+1,iapm)+(pp_r2_lut(l_lut_base+2,iapm)-pp_r2_lut(l_lut_base+1,iapm))* &
+                          real(idxd-real(l_lut_base,8),4))
                      f1=f1+fpp
                      af(:,ip2)=af(:,ip2)-fpp
                   endif
@@ -727,11 +722,10 @@ contains
                   rvec=xf(:,ip2)-xf(:,ip1)
                   r2=rvec(1)*rvec(1)+rvec(2)*rvec(2)+rvec(3)*rvec(3)
                   if (r2<pp_range2) then
-                     pp_lut_scaled=int(real(r2,8)/pp_lut_dr2,8)
-                     pp_lut_base=min(int(pp_r2_lut_n-1,8),pp_lut_scaled)
-                     pp_lut_rem=0_8
-                     fpp=rvec*(pp_r2_lut(pp_lut_base+1,iapm)+(pp_r2_lut(pp_lut_base+2,iapm)-pp_r2_lut(pp_lut_base+1,iapm))* &
-                          real(r2-real(pp_lut_base,4)*real(pp_lut_dr2,4),4)/real(pp_lut_dr2,4))
+                     idxd=real(r2,8)*inv_dr2
+                     l_lut_base=min(int(pp_r2_lut_n-1,8),int(idxd,8))
+                     fpp=rvec*(pp_r2_lut(l_lut_base+1,iapm)+(pp_r2_lut(l_lut_base+2,iapm)-pp_r2_lut(l_lut_base+1,iapm))* &
+                          real(idxd-real(l_lut_base,8),4))
                      f1=f1+fpp
                      af(:,ip2)=af(:,ip2)-fpp
                   endif
