@@ -62,7 +62,11 @@ class SubtileWorkPool {
     // gpu_throttle_ms 是可选的等待参数，不是力计算的时间步长。
     steal_enabled = (read_env_int("CUBE_STEAL_SUBTILES", 1, 0) != 0);
     steal_min_remain = read_env_int("CUBE_STEAL_MIN_REMAIN", 32, 0);
-    steal_max_lev = std::min(5, read_env_int("CUBE_STEAL_MAX_LEV", 3, 2));
+    const int req_steal_max_lev = read_env_int("CUBE_STEAL_MAX_LEV", 3, 2);
+    if (req_steal_max_lev > 3) {
+      std::fprintf(stderr, "CUBE_STEAL_MAX_LEV=%d clamped to 3 (CPU cubefft limit under CUDA)\n", req_steal_max_lev);
+    }
+    steal_max_lev = std::min(3, req_steal_max_lev);
     gpu_throttle_ms = read_env_int("CUBE_GPU_THROTTLE_MS", 0, 0);
 
     for (int loc = 0; loc < ns3_; ++loc) {

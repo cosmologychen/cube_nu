@@ -13,16 +13,24 @@ subroutine buffer_v
   use variables
   implicit none
   save
+#ifdef PID
+  integer(8) n
+  integer(pid_disk_kind) limits(2)
+  logical invalid
+#endif
   call tic(6)
   call buffer_xvp(.false.,.true.)
-  if (head) print*, '  check PID range after buffer_v:',&
-            minval(pid(:sum(rhoc*int(1,kind=8)))),maxval(pid(:sum(rhoc*int(1,kind=8))))
-  if (minval(pid(:sum(rhoc*int(1,kind=8))))<1) then
-    print*, '  pid are not all positive'
-    print*, '  number of 0s =',count(pid(:sum(rhoc*int(1,kind=8)))==0)
-    print*, minloc(pid(:sum(rhoc*int(1,kind=8))))
-    !stop
+#ifdef PID
+  n=sum(rhoc*1_8)
+  if (head) then
+    limits=particle_id_range(n)
+    print*, '  check PID range after buffer_v:',limits
+    invalid=limits(1)<1
+  else
+    invalid=invalid_particle_ids(n)
   endif
+  if (invalid) call report_invalid_ids(n)
+#endif
   call toc(6)
 endsubroutine
 

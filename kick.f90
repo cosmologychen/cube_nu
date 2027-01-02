@@ -1,4 +1,5 @@
 subroutine kick
+   use, intrinsic :: iso_c_binding, only: c_float,c_float_complex,c_size_t,c_f_pointer,c_loc
    use omp_lib
    use variables
    use pencil_fft
@@ -19,7 +20,6 @@ subroutine kick
 #else
    integer ires(ns3),nl(3),nh(3),i1,i2,it,i3,isort(ns3)
 #endif
-   real,allocatable :: rho_th(:,:,:),phi_th(:,:,:),force_th(:,:,:,:)
    real(8),allocatable :: ptotal(:),ttotal(:)
    real(8) pt
    real npc_max(ns3) ! 各 subtile 内单元最大粒子数除以 64，用于分级
@@ -35,8 +35,6 @@ subroutine kick
    type(c_ptr) :: gpu_handle ! 本次 kick 的 GPU worker 句柄
    real :: steal_vmax_all(3) ! CPU 接手的 subtile 中，各方向速度绝对值的最大值
 #endif
-   real rho_std(ngp*nnt,ngp*nnt,ngp*nnt)
-   real rho_fin(ngp*nnt*nns,ngp*nnt*nns,ngp*nnt*nns)
 
    !nu
    if (Mass_nu > 0) then
@@ -77,17 +75,14 @@ subroutine kick
    vmax=0; f2max=0; pt=0
    allocate(ptotal(nnt**3),ttotal(nnt**3)); ptotal=0
    !$omp paralleldo num_threads(nteam) schedule(dynamic,1) default(shared) &
-   !$omp& private(itile,iteam,pm,rho_th,force_th,vmax_team,f2max_team) reduction(max:vmax,f2max) reduction(+:pt)
+   !$omp& private(itile,iteam,iapm,pm,vmax_team,f2max_team) reduction(max:vmax,f2max) reduction(+:pt)
    do itile=1,nnt**3
       iteam=omp_get_thread_num()+1; iapm=1; pm%pm_layer=2; pm%iapm=iapm; pm%nwork=ngt; pm%nstart(:)=1-ngb
       pm%nend(:)=ngp+ngb; pm%nend(1)=pm%nend(1)+2; pm%tile1(:)=ixyz2(:,itile); pm%tile2(:)=ixyz2(:,itile)
       pm%nloop=ncb; pm%nex=ngb+1; pm%nphy=ngp; pm%gridsize=1; pm%tile_shift=0; pm%utile_shift=0;
       pm%m1=1-ngb; pm%m2=ngp+ngb; pm%nforce=ngp; pm%m1phi(:)=1-ngb; pm%m2phi(:)=ngp+ngb; pm%m2phi(1)=pm%m2phi(1)+2
       pm%sigv1=sigma_vi; pm%sigv2=sigma_vi_new; pm%nc1(:)=1; pm%nc2(:)=nt
-      allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
-      allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
-      call pm_thread(rho2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-      deallocate(rho_th,force_th)
+      call pm_thread(pm,itile,iteam,f2max_team,vmax_team)
 #ifdef CUDA
       if (PM3) call gpu_merge_tile(gpu_handle,itile,iteam)
 #endif
@@ -124,7 +119,7 @@ subroutine kick
       do iapm=2,5
          if (head) print*,'speed test: iapm =',iapm
          !$omp paralleldo num_threads(nteam) schedule(dynamic,1)&
-         !$omp& default(shared) private(it,iteam,itile,nl,nh,i1,i2,i3,pm,rho_th,force_th,vmax_team,f2max_team)&
+         !$omp& default(shared) private(it,iteam,itile,nl,nh,i1,i2,i3,pm,vmax_team,f2max_team)&
          !$omp& reduction(max:vmax,f2max) reduction(+:pt)
          do it=1,ns3
             iteam=omp_get_thread_num()+1; itile=isort(it); nl=(ixyz3(1:3,itile)-1)*ntt+1; nh=ixyz3(1:3,itile)*ntt
@@ -135,19 +130,10 @@ subroutine kick
             pm%m2=nfp(iapm)+nfb(iapm);pm%nforce=nfp(iapm); pm%m1phi(:)=1-nfb(iapm); pm%m2phi(:)=nfp(iapm)+nfb(iapm);
             pm%m2phi(1)=pm%m2phi(1)+2; pm%sigv1=sigma_vi; pm%sigv2=sigma_vi
             pm%nc1(:)=(ixyz3(1:3,itile)-1)*ntt+1; pm%nc2(:)=ixyz3(1:3,itile)*ntt
-            allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
-            allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
             selectcase(iapm)
-             case(2)
-               call pm_thread(rho3_2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-             case(3)
-               call pm_thread(rho3_4(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-             case(4)
-               call pm_thread(rho3_6(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-             case(5)
-               call pm_thread(rho3_8(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
+             case(2:5)
+               call pm_thread(pm,itile,iteam,f2max_team,vmax_team)
             endselect
-            deallocate(rho_th,force_th)
             speed(1,iapm,itile)=npc_max(itile)
             speed(3,iapm,itile)=ttotal(itile)
          enddo
@@ -187,7 +173,7 @@ subroutine kick
       allocate(ptotal(ns3),ttotal(ns3)); ptotal=0
       pm%f2max=0; f2_max_pp=0; vmax=0; f2max=0; pt=0;
       !$omp paralleldo num_threads(nteam) schedule(dynamic,1)&
-      !$omp& default(shared) private(it,iteam,itile,iapm,nl,nh,i1,i2,i3,pm,rho_th,force_th,vmax_team,f2max_team)&
+      !$omp& default(shared) private(it,iteam,itile,iapm,nl,nh,i1,i2,i3,pm,vmax_team,f2max_team)&
       !$omp& reduction(max:vmax,f2max) reduction(+:pt)
       do it=1,ns3
          iteam=omp_get_thread_num()+1; itile=isort(it); iapm=ires(itile); nl=(ixyz3(1:3,itile)-1)*ntt+1; nh=ixyz3(1:3,itile)*ntt
@@ -198,19 +184,10 @@ subroutine kick
          pm%m2=nfp(iapm)+nfb(iapm);pm%nforce=nfp(iapm); pm%m1phi(:)=1-nfb(iapm); pm%m2phi(:)=nfp(iapm)+nfb(iapm);
          pm%m2phi(1)=pm%m2phi(1)+2; pm%sigv1=sigma_vi; pm%sigv2=sigma_vi
          pm%nc1(:)=(ixyz3(1:3,itile)-1)*ntt+1; pm%nc2(:)=ixyz3(1:3,itile)*ntt
-         allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
-         allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
          selectcase(iapm)
-          case(2)
-            call pm_thread(rho3_2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-          case(3)
-            call pm_thread(rho3_4(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-          case(4)
-            call pm_thread(rho3_6(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
-          case(5)
-            call pm_thread(rho3_8(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,f2max_team,vmax_team)
+          case(2:5)
+            call pm_thread(pm,itile,iteam,f2max_team,vmax_team)
          endselect
-         deallocate(rho_th,force_th)
          f2max=max(f2max,f2max_team); vmax=max(vmax,vmax_team)
       enddo
       !$omp endparalleldo
@@ -363,7 +340,6 @@ contains
       real,intent(inout) :: steal_vmax_all(3) ! CPU 接手的全部 subtile 的各方向最大绝对速度
       integer(c_int) :: steal_it_c, steal_itile_c, steal_claimed ! 任务池位置、Fortran subtile 编号、领取状态
       integer :: itile ! 当前接手的 subtile 编号，用于索引 ixyz3
-      real,allocatable :: rho_th(:,:,:),force_th(:,:,:,:) ! 各线程的 PM3 密度与力网格工作数组（含 buffer）
       real :: steal_f2_pm3, steal_f2_pp, steal_vmax_pm3(3), steal_vmax_sub(3) ! 当前 subtile 的 PM3/PP 最大力平方与各方向最大绝对速度
 
       ! ptotal, ttotal and pt are host-associated in pm_thread and PP_Force.
@@ -373,7 +349,7 @@ contains
          ttotal=0.0d0
          pt=0.0d0
          !$omp parallel num_threads(nteam) default(shared) &
-         !$omp& private(iteam,steal_it_c,steal_itile_c,steal_claimed,itile,iapm,pm,rho_th,force_th, &
+         !$omp& private(iteam,steal_it_c,steal_itile_c,steal_claimed,itile,iapm,pm, &
          !$omp&         steal_f2_pm3,steal_f2_pp,steal_vmax_pm3,steal_vmax_sub) &
          !$omp& reduction(max:steal_vmax_all) reduction(+:pt)
          iteam=omp_get_thread_num()+1
@@ -389,19 +365,12 @@ contains
             pm%m2=nfp(iapm)+nfb(iapm); pm%nforce=nfp(iapm); pm%m1phi(:)=1-nfb(iapm); pm%m2phi(:)=nfp(iapm)+nfb(iapm)
             pm%m2phi(1)=pm%m2phi(1)+2; pm%sigv1=sigma_vi; pm%sigv2=sigma_vi
             pm%nc1(:)=(ixyz3(1:3,itile)-1)*ntt+1; pm%nc2(:)=ixyz3(1:3,itile)*ntt
-            allocate(rho_th(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
-            allocate(force_th(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
             select case(iapm)
-             case(2)
-               call pm_thread(rho3_2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
-             case(3)
-               call pm_thread(rho3_4(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
-             case(4)
-               call pm_thread(rho3_6(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
-             case(5)
-               call pm_thread(rho3_8(:,:,:,iteam),rho_th,force_th,pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+             case(2:3)
+               call pm_thread(pm,itile,iteam,steal_f2_pm3,steal_vmax_pm3)
+             case default
+               error stop 'CUDA steal stage exceeds CPU cubefft limit'
             end select
-            deallocate(rho_th,force_th)
             steal_f2_pp=0.0; steal_vmax_sub=0.0
             if (do_pp) call PP_Force(pm,itile,iteam,steal_f2_pp,steal_vmax_sub)
             steal_vmax_all=max(steal_vmax_all,max(steal_vmax_pm3,steal_vmax_sub))
@@ -460,15 +429,20 @@ contains
       integer(8) coord2(3),grid2(3),qfloor,dcoord(3),d2,cutoff2,l_lut_base
       integer d
       integer cellijk(3)
-      integer(8),allocatable :: ip_tmp(:),ip_local(:)
+      integer(8),allocatable :: ip_tmp(:)
+      integer(8),pointer,contiguous :: ip_local(:)
       real xvec(3),rvec(3),rmag,r2,fpp(3),f1(3),pp_range,pp_range2,f2max_t,vmax_t(:),nbb,mass_scale,v_scale,inv_hcoord
       real(8) :: inv_dr2,inv_dindex,idxd
 #ifdef ZIPX
-      integer(4),allocatable :: xcode_tmp(:,:),xcode(:,:)
+      integer(4),allocatable :: xcode_tmp(:,:)
+      integer(4),pointer,contiguous :: xcode(:,:)
 #else
-      real,allocatable :: xf_tmp(:,:),xf(:,:)
+      real,allocatable :: xf_tmp(:,:)
+      real,pointer,contiguous :: xf(:,:)
 #endif
-      real,allocatable :: af(:,:)
+      real,pointer,contiguous :: af(:,:),pp_words(:)
+      integer n_ext_slots
+      integer(c_size_t) n_coord,n_ids
 
       call system_clock(tteam1,tteam_rate)
       iapm=pm%iapm
@@ -573,13 +547,26 @@ contains
 
       allocate(active_ijk(3,max(1,n_phy_cnt)))
       allocate(active_ext_ijk(3,max(1,n_ext_cnt)))
+      n_ext_slots=max(1,n_ext_cnt)
+      n_ids=int(max(1,n_phy_cnt),c_size_t)
+      n_coord=3*int(n_ext_slots,c_size_t)
+      call cubefft_borrow_words(iteam,2*n_coord+2*n_ids,pp_words)
+      if (associated(pp_words)) then
 #ifdef ZIPX
-      allocate(xcode(3,max(1,n_ext_cnt)))
+         call c_f_pointer(c_loc(pp_words(1)),xcode,[3,n_ext_slots])
 #else
-      allocate(xf(3,max(1,n_ext_cnt)))
+         xf(1:3,1:n_ext_slots) => pp_words(:n_coord)
 #endif
-      allocate(af(3,max(1,n_ext_cnt)))
-      allocate(ip_local(max(1,n_phy_cnt)))
+         af(1:3,1:n_ext_slots) => pp_words(n_coord+1:2*n_coord)
+         call c_f_pointer(c_loc(pp_words(2*n_coord+1)),ip_local,[n_ids])
+      else
+#ifdef ZIPX
+         allocate(xcode(3,n_ext_slots))
+#else
+         allocate(xf(3,n_ext_slots))
+#endif
+         allocate(af(3,n_ext_slots),ip_local(n_ids))
+      endif
 #ifdef ZIPV
       allocate(p_ijk_phy(3,max(1,n_phy_cnt)))
 #endif
@@ -764,12 +751,21 @@ contains
 #endif
       enddo
 
-      deallocate(cell_start,cell_count,active_ijk,active_ext_ijk,af,ip_local)
+      deallocate(cell_start,cell_count,active_ijk,active_ext_ijk)
+      if (.not.associated(pp_words)) then
 #ifdef ZIPX
-      deallocate(xcode)
+         deallocate(xcode)
 #else
-      deallocate(xf)
+         deallocate(xf)
 #endif
+         deallocate(af,ip_local)
+      endif
+#ifdef ZIPX
+      nullify(xcode)
+#else
+      nullify(xf)
+#endif
+      nullify(af,ip_local,pp_words)
 #ifdef ZIPV
       deallocate(p_ijk_phy)
 #endif
@@ -780,26 +776,36 @@ contains
 
 
 
-   !! call pm_thread(rho2(:,:,:,iteam),rho_th,force_th,pm,itile,iteam)
-   subroutine pm_thread(density,rho_th,force_th,pm,itile,iteam,f2max_t,vmax_t)
+   recursive subroutine pm_thread(pm,itile,iteam,f2max_t,vmax_t)
       use omp_lib
       use ieee_arithmetic
       implicit none
       integer,parameter :: nlayer=3 ! thread save for TSC intepolation
       type(type_pm) pm
-      real,contiguous :: density(pm%nstart(1):,pm%nstart(2):,pm%nstart(3):)
-      !complex density_k(pm%nwork/2+1,pm%nwork,pm%nwork)
-      real,contiguous :: rho_th(1-pm%nex:,1-pm%nex:,1-pm%nex:)
-      real,contiguous :: force_th(1:,0:,0:,0:)
+      real(c_float),pointer,contiguous :: density(:,:,:),real_view(:,:,:)
+      complex(c_float_complex),pointer,contiguous :: spectrum(:,:,:)
+      real,allocatable,target :: scratch(:)
+      real,pointer,contiguous :: rho_th(:,:,:),force_th(:,:,:,:)
+      integer rho_lower,rho_upper,force_upper
+      integer(8) rho_elements,force_elements
       integer(4) itile,iteam,iapm,i_0,j_0,k_0,i_n(4),j_n(4),k_n(4),tteam1,tteam2,tteam_rate
       integer i,j,k,l,np,idx0(ndim,p+1),ilayer,i1,i2,i3,ix,iy,iz,n1(ndim),n2(ndim)
       integer(8) ip,nzero
       real(8) xpos(ndim),nbb,rho_sum
       real dx(ndim,p+1),l3(ndim),dv(ndim),vreal(ndim),f2max_t,vmax_t(:)
-      !equivalence(density,density_k)
 
       call system_clock(tteam1,tteam_rate)
-      iapm=pm%iapm; density=0; nbb=pm%nphy+pm%nex-1
+      iapm=pm%iapm
+      call cubefft_views(iteam,iapm,real_view,spectrum)
+      density(pm%nstart(1):,pm%nstart(2):,pm%nstart(3):) => real_view
+      rho_lower=1-pm%nex
+      rho_upper=pm%nphy+pm%nex
+      force_upper=pm%nforce+1
+      rho_elements=(int(rho_upper,8)-rho_lower+1)**3
+      force_elements=int(ndim,8)*(int(force_upper,8)+1)**3
+      allocate(scratch(max(rho_elements,force_elements)))
+      rho_th(rho_lower:rho_upper,rho_lower:rho_upper,rho_lower:rho_upper) => scratch(:rho_elements)
+      density=0; nbb=pm%nphy+pm%nex-1
       do iz=pm%tile1(3),pm%tile2(3) ! interpolate particles to density field
          do iy=pm%tile1(2),pm%tile2(2)
             do ix=pm%tile1(1),pm%tile2(1)
@@ -886,29 +892,41 @@ contains
          enddo
       enddo
 
+      ! PM2 and PM3 use the same team storage, viewed at the current grid size.
       selectcase(pm%pm_layer)
        case(0)
        case(1)
        case(2)
-         call sfftw_execute(plan2(iteam))
-         rho2k(:,:,:,iteam)=rho2k(:,:,:,iteam)*tf2
-         call sfftw_execute(iplan2(iteam))
+         call cubefft_forward(iteam,iapm,density,spectrum)
+         spectrum=spectrum*tf2
+         call cubefft_inverse(iteam,iapm,spectrum,density)
        case(3)
-         call sfftw_execute(plan3(iteam,iapm))
+         call cubefft_forward(iteam,iapm,density,spectrum)
+#ifdef CUDA
          selectcase(iapm)
           case(2)
-            rho3k_2(:,:,:,iteam) =rho3k_2(:,:,:,iteam)*tf3_2
+            spectrum=spectrum*tf3_2
           case(3)
-            rho3k_4(:,:,:,iteam) =rho3k_4(:,:,:,iteam)*tf3_4
-          case(4)
-            rho3k_6(:,:,:,iteam) =rho3k_6(:,:,:,iteam)*tf3_6
-          case(5)
-            rho3k_8(:,:,:,iteam) =rho3k_8(:,:,:,iteam)*tf3_8
-            !  case(6)
-            !    rho3k_12(:,:,:,iteam)=rho3k_12(:,:,:,iteam)*tf3_12
+            spectrum=spectrum*tf3_4
+          case default
+            error stop 'CUDA steal stage exceeds CPU cubefft limit'
          endselect
-         call sfftw_execute(iplan3(iteam,iapm))
+#else
+         selectcase(iapm)
+          case(2)
+            spectrum=spectrum*tf3_2
+          case(3)
+            spectrum=spectrum*tf3_4
+          case(4)
+            spectrum=spectrum*tf3_6
+          case(5)
+            spectrum=spectrum*tf3_8
+         endselect
+#endif
+         call cubefft_inverse(iteam,iapm,spectrum,density)
       endselect
+      nullify(rho_th)
+      force_th(1:ndim,0:force_upper,0:force_upper,0:force_upper) => scratch(:force_elements)
       call potential_to_force(force_th,density,pm,f2max_t)
       vmax_t=0
 

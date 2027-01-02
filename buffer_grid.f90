@@ -127,8 +127,9 @@ subroutine redistribute_cdm
    implicit none
    save
    integer(8),parameter :: unit8=1
-   integer(8) nshift,checkxp0,checkxp1,checkpid0,checkpid1
-   integer i,iy,iz
+   integer(8) checkxp0,checkxp1,checkpid0,checkpid1
+   integer i,iy,iz,tx,ty,tz
+   integer(8) expanded,slot,seg_len,src0,dst0
    call tic(9)
    if (head) then
       print*,''
@@ -138,7 +139,12 @@ subroutine redistribute_cdm
    ! check
 
 ! #ifdef ZIPX
-   overhead_image=sum(rhoc*unit8)/real(np_image_max,8)
+   expanded=sum(rhoc*unit8)
+   if (expanded>np_image_max) then
+      print *, 'image', this_image(), 'physical', sim%nplocal, 'with halo', expanded, 'capacity', np_image_max
+      error stop 'particle redistribution exceeds image capacity'
+   endif
+   overhead_image=expanded/real(np_image_max,8)
 ! #else
 !    overhead_image=sim%nplocal/real(np_image_max,8)
 ! #endif
@@ -170,43 +176,70 @@ subroutine redistribute_cdm
       error stop
    endif
 
-   ! shift to right
+   ! Single-pass backward in-place expansion; buffer gaps and expanded+1: tail
+   ! may retain stale values and are overwritten by buffer_x / buffer_v for valid halo slots.
    !checkxp0=sum(xp*unit8)
    !checkpid0=sum(pid)
-   nshift=np_image_max-sim%nplocal
-   !$omp parallelsections default(shared)
-   !$omp section
-   xp(:,nshift+1:np_image_max)=xp(:,1:sim%nplocal)
-   xp(:,1:nshift)=0
-   !$omp section
-   vp(:,nshift+1:np_image_max)=vp(:,1:sim%nplocal)
-   vp(:,1:nshift)=0
-# ifdef PID
-   !$omp section
-   pid(nshift+1:np_image_max)=pid(1:sim%nplocal)
-   pid(1:nshift)=0
-# endif
-   !$omp endparallelsections
-
    call spine_image(rhoc,idx_b_l,idx_b_r,ppl0,pplr,pprl,ppr0,ppl,ppr)
-   do itz=1,nnt
-      do ity=1,nnt
-         do itx=1,nnt
-            do iz=1,nt
-               do iy=1,nt
-                  xp(:,ppl0(iy,iz,itx,ity,itz)+1:ppr0(iy,iz,itx,ity,itz))=xp(:,nshift+ppl(iy,iz,itx,ity,itz)+1:nshift+ppr(iy,iz,itx,ity,itz))
-                  vp(:,ppl0(iy,iz,itx,ity,itz)+1:ppr0(iy,iz,itx,ity,itz))=vp(:,nshift+ppl(iy,iz,itx,ity,itz)+1:nshift+ppr(iy,iz,itx,ity,itz))
-#     ifdef PID
-                  pid(ppl0(iy,iz,itx,ity,itz)+1:ppr0(iy,iz,itx,ity,itz))=pid(nshift+ppl(iy,iz,itx,ity,itz)+1:nshift+ppr(iy,iz,itx,ity,itz))
-#     endif
+   !$omp parallel sections default(shared) private(tz,ty,tx,iz,iy,seg_len,dst0,src0,slot)
+   !$omp section
+   do tz=nnt,1,-1
+      do ty=nnt,1,-1
+         do tx=nnt,1,-1
+            do iz=nt,1,-1
+               do iy=nt,1,-1
+                  seg_len=ppr(iy,iz,tx,ty,tz)-ppl(iy,iz,tx,ty,tz)
+                  dst0=ppl0(iy,iz,tx,ty,tz)
+                  src0=ppl(iy,iz,tx,ty,tz)
+                  if (seg_len<=0_8 .or. dst0==src0) cycle
+                  do slot=seg_len,1_8,-1_8
+                     xp(:,dst0+slot)=xp(:,src0+slot)
+                  enddo
                enddo
             enddo
          enddo
       enddo
    enddo
-   xp(:,idx_b_r(nt+ncb,nt+ncb,nnt,nnt,nnt)+1:)=0
+   !$omp section
+   do tz=nnt,1,-1
+      do ty=nnt,1,-1
+         do tx=nnt,1,-1
+            do iz=nt,1,-1
+               do iy=nt,1,-1
+                  seg_len=ppr(iy,iz,tx,ty,tz)-ppl(iy,iz,tx,ty,tz)
+                  dst0=ppl0(iy,iz,tx,ty,tz)
+                  src0=ppl(iy,iz,tx,ty,tz)
+                  if (seg_len<=0_8 .or. dst0==src0) cycle
+                  do slot=seg_len,1_8,-1_8
+                     vp(:,dst0+slot)=vp(:,src0+slot)
+                  enddo
+               enddo
+            enddo
+         enddo
+      enddo
+   enddo
+# ifdef PID
+   !$omp section
+   do tz=nnt,1,-1
+      do ty=nnt,1,-1
+         do tx=nnt,1,-1
+            do iz=nt,1,-1
+               do iy=nt,1,-1
+                  seg_len=ppr(iy,iz,tx,ty,tz)-ppl(iy,iz,tx,ty,tz)
+                  dst0=ppl0(iy,iz,tx,ty,tz)
+                  src0=ppl(iy,iz,tx,ty,tz)
+                  if (seg_len<=0_8 .or. dst0==src0) cycle
+                  do slot=seg_len,1_8,-1_8
+                     pid(dst0+slot)=pid(src0+slot)
+                  enddo
+               enddo
+            enddo
+         enddo
+      enddo
+   enddo
+# endif
+   !$omp end parallel sections
    !checkxp1=sum(xp*unit8)
-   pid(idx_b_r(nt+ncb,nt+ncb,nnt,nnt,nnt)+1:)=0
    !checkpid1=sum(pid)
    !if (checkxp0/=checkxp1) then
    !  print*, '  error in shifting xp back',image,checkxp0,checkxp1

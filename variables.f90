@@ -1,4 +1,5 @@
 module variables
+   use, intrinsic :: iso_c_binding, only: c_int16_t
    use omp_lib
    use parameters
    implicit none
@@ -28,7 +29,7 @@ module variables
    real,parameter :: G_grid=1.0/6.0/pi
 
    integer ifs,itx,ity,itz,ifx,ify,ifz,iapm,napm(7)[*]
-   integer(8) plan1,plan2(nteam),plan3(nteam,2:7),iplan1,iplan2(nteam),iplan3(nteam,2:7),plan0,iplan0 ! FFT plans
+   integer(8) plan1,iplan1,plan0,iplan0 ! FFT plans
    integer(4) ijk(3,n_neighbor),iteam,ipm2,ipm3,ixyz2(3,nnt**3),ixyz3(6,(nnt*nns)**3)
    ! integer(OMP_integer_kind) ith,nth
 
@@ -41,21 +42,33 @@ module variables
 
    integer(4),allocatable :: rhoc(:,:,:,:,:,:)[:,:,:]
 #ifdef ZIPX
-   integer(izipx),allocatable :: xp(:,:)[:,:,:],xp_new(:,:)
+   integer(izipx),allocatable :: xp(:,:)[:,:,:]
+   integer(izipx),allocatable,target :: xp_new(:,:)
 #else
-   real(4),allocatable :: xp(:,:)[:,:,:],xp_new(:,:)
+   real(4),allocatable :: xp(:,:)[:,:,:]
+   real(4),allocatable,target :: xp_new(:,:)
 #endif
 
 
 #ifdef ZIPV
-   integer(izipv),allocatable :: vp(:,:)[:,:,:],vp_new(:,:)
+   integer(izipv),allocatable :: vp(:,:)[:,:,:]
+   integer(izipv),allocatable,target :: vp_new(:,:)
    real(4),allocatable :: vfield(:,:,:,:,:,:,:)[:,:,:]
 #else
-   real(4),allocatable :: vp(:,:)[:,:,:],vp_new(:,:)
+   real(4),allocatable :: vp(:,:)[:,:,:]
+   real(4),allocatable,target :: vp_new(:,:)
 #endif
 
 #ifdef PID
-   integer(izipi),allocatable :: pid(:)[:,:,:],pid_new(:)
+   integer,parameter,private :: pid_word_bits=bit_size(0_c_int16_t)
+   type, bind(C) :: pid_slot
+      integer(c_int16_t) :: words(izipi)
+   end type pid_slot
+   type(pid_slot),parameter :: empty_pid=pid_slot(spread(0_c_int16_t,1,izipi))
+   integer(8),parameter,private :: pid_slot_max=merge(huge(0_8),ishft(1_8,pid_word_bits*min(izipi,3))-1_8,izipi>=4)
+   integer,parameter,private :: pid_io_chunk=65536
+   type(pid_slot),allocatable :: pid(:)[:,:,:]
+   type(pid_slot),allocatable,target :: pid_new(:)
 #endif
 
    integer,parameter :: ns3=(nnt*nns)**3
@@ -64,29 +77,6 @@ module variables
    real rho0(ng+2,ng,ng)
    complex rho0k(ng/2+1,ng,ng)
    equivalence(rho0,rho0k)
-   real rho2(1-ngb:ngp+ngb+2,1-ngb:ngp+ngb,1-ngb:ngp+ngb,nteam)
-   complex rho2k(ngt/2+1,ngt,ngt,nteam)
-   equivalence(rho2,rho2k)
-!#ifdef skip
-   real rho3_2(1-nfb(2):nfp(2)+nfb(2)+2,1-nfb(2):nfp(2)+nfb(2),1-nfb(2):nfp(2)+nfb(2),nteam)
-   real rho3_4(1-nfb(3):nfp(3)+nfb(3)+2,1-nfb(3):nfp(3)+nfb(3),1-nfb(3):nfp(3)+nfb(3),nteam)
-   real rho3_6(1-nfb(4):nfp(4)+nfb(4)+2,1-nfb(4):nfp(4)+nfb(4),1-nfb(4):nfp(4)+nfb(4),nteam)
-   real rho3_8(1-nfb(5):nfp(5)+nfb(5)+2,1-nfb(5):nfp(5)+nfb(5),1-nfb(5):nfp(5)+nfb(5),nteam)
-   !real rho3_12(1-nfb(6):nfp(6)+nfb(6)+2,1-nfb(6):nfp(6)+nfb(6),1-nfb(6):nfp(6)+nfb(6),nteam)
-   !real rho3_16(1-nfb(7):nfp(7)+nfb(7)+2,1-nfb(7):nfp(7)+nfb(7),1-nfb(7):nfp(7)+nfb(7))
-   complex rho3k_2(nft(2)/2+1,nft(2),nft(2),nteam)
-   complex rho3k_4(nft(3)/2+1,nft(3),nft(3),nteam)
-   complex rho3k_6(nft(4)/2+1,nft(4),nft(4),nteam)
-   complex rho3k_8(nft(5)/2+1,nft(5),nft(5),nteam)
-   !complex rho3k_12(nft(6)/2+1,nft(6),nft(6),nteam)
-   !complex rho3k_16(nft(7)/2+1,nft(7),nft(7))
-   equivalence(rho3_2,rho3k_2)
-   equivalence(rho3_4,rho3k_4)
-   equivalence(rho3_6,rho3k_6)
-   equivalence(rho3_8,rho3k_8)
-   !equivalence(rho3_12,rho3k_12)
-   !equivalence(rho3_16,rho3k_16)
-!#endif
 
    integer(8),dimension(1-ncb:nt+ncb,1-ncb:nt+ncb,nnt,nnt,nnt),codimension[nn,nn,*] :: idx_b_l,idx_b_r
    integer(8),dimension(nt,nt,nnt,nnt,nnt),codimension[nn,nn,*] :: ppl0,pplr,pprl,ppr0,ppl,ppr
@@ -113,6 +103,152 @@ module variables
 
 contains
    include 'simd.inc'
+#ifdef PID
+   ! Packed PID storage: izipi counts int16 words (2, 3, or 4); disk IDs stay 8-byte.
+   pure function unpack_pid(slot) result(value)
+      type(pid_slot), intent(in) :: slot
+      integer(pid_disk_kind) :: value
+      integer k
+
+      value=0_pid_disk_kind
+      do k=1,izipi
+         value=ior(value,ishft(iand(int(slot%words(k),pid_disk_kind),65535_pid_disk_kind),pid_word_bits*(k-1)))
+      enddo
+   end function unpack_pid
+
+   pure function pack_pid(value) result(slot)
+      integer(pid_disk_kind), intent(in) :: value
+      type(pid_slot) :: slot
+      integer k, word
+
+      do k=1,izipi
+         word=int(ibits(value,pid_word_bits*(k-1),pid_word_bits))
+         if (word>=32768) word=word-65536
+         slot%words(k)=int(word,c_int16_t)
+      enddo
+   end function pack_pid
+
+   subroutine read_particle_ids(unit,n,limits)
+      integer, intent(in) :: unit
+      integer(8), intent(in) :: n
+      integer(pid_disk_kind), intent(out) :: limits(2)
+      integer(pid_disk_kind) :: values(pid_io_chunk)
+      integer(8) :: first,last,i
+      integer(pid_disk_kind) :: value,lowest,highest
+
+      if (izipi<2 .or. izipi>4 .or. storage_size(empty_pid)/=pid_word_bits*izipi) &
+         error stop 'PID: invalid izipi or slot size'
+      lowest=huge(0_pid_disk_kind)
+      highest=-lowest
+      do first=1,n,pid_io_chunk
+         last=min(first+pid_io_chunk-1,n)
+         read(unit) values(:last-first+1)
+         do i=first,last
+            value=values(i-first+1)
+            if (value<1_pid_disk_kind .or. value>pid_slot_max) then
+               print*, 'PID out of range: value=',value,' izipi=',izipi,' max=',pid_slot_max
+               error stop 'PID: checkpoint ID outside current izipi range (increase izipi / IZIPI_OVERRIDE)'
+            endif
+            lowest=min(lowest,value)
+            highest=max(highest,value)
+            pid(i)=pack_pid(value)
+         enddo
+      enddo
+      limits=[lowest,highest]
+   end subroutine read_particle_ids
+
+   subroutine write_particle_ids(unit,n,limits)
+      integer, intent(in) :: unit
+      integer(8), intent(in) :: n
+      integer(pid_disk_kind), intent(out) :: limits(2)
+      integer(pid_disk_kind) :: values(pid_io_chunk)
+      integer(8) :: first,last,i
+      integer(pid_disk_kind) :: value,lowest,highest
+
+      lowest=huge(0_pid_disk_kind)
+      highest=-lowest
+      do first=1,n,pid_io_chunk
+         last=min(first+pid_io_chunk-1,n)
+         do i=first,last
+            value=unpack_pid(pid(i))
+            lowest=min(lowest,value)
+            highest=max(highest,value)
+            values(i-first+1)=value
+         enddo
+         write(unit) values(:last-first+1)
+      enddo
+      limits=[lowest,highest]
+   end subroutine write_particle_ids
+
+   function particle_id_range(n) result(limits)
+      integer(8), intent(in) :: n
+      integer(pid_disk_kind) :: limits(2)
+      integer(8) :: i
+      integer(pid_disk_kind) :: value,lowest,highest
+
+      lowest=huge(0_pid_disk_kind)
+      highest=-lowest
+      !$omp simd private(value) reduction(min:lowest) reduction(max:highest)
+      do i=1,n
+         value=unpack_pid(pid(i))
+         lowest=min(lowest,value)
+         highest=max(highest,value)
+      enddo
+      limits=[lowest,highest]
+   end function particle_id_range
+
+   logical function invalid_particle_ids(n) result(invalid)
+      integer(8), intent(in) :: n
+      integer(8) i
+
+      invalid=.false.
+      !$omp simd reduction(.or.:invalid)
+      do i=1,n
+         invalid=invalid.or.pid_is_zero(pid(i))
+      enddo
+   end function invalid_particle_ids
+
+   elemental logical function pid_is_zero(slot)
+      type(pid_slot), intent(in) :: slot
+      pid_is_zero=all(slot%words==0_c_int16_t)
+   end function pid_is_zero
+
+   subroutine write_gadget_ids(unit,first,last)
+      integer, intent(in) :: unit
+      integer(8), intent(in) :: first,last
+      integer(8) i
+      write(unit) (unpack_pid(pid(i)),i=first,last)
+   end subroutine write_gadget_ids
+
+   subroutine report_invalid_ids(n)
+      integer(8), intent(in) :: n
+
+      print*, '  pid are not all positive'
+      print*, '  number of 0s =',count(pid_is_zero(pid(:n)))
+      print*, '  first zero =',findloc(pid_is_zero(pid(:n)),.true.,dim=1)
+   end subroutine report_invalid_ids
+#endif
+
+   subroutine reserve_drift_buffers(slots)
+      integer(8), intent(in) :: slots
+
+      if (allocated(xp_new)) then
+         if (size(xp_new,2,kind=8)>=slots) return
+         call free_drift_buffers()
+      endif
+      allocate(xp_new(3,slots),vp_new(3,slots))
+#ifdef PID
+      allocate(pid_new(slots))
+#endif
+   end subroutine reserve_drift_buffers
+
+   subroutine free_drift_buffers()
+      if (.not.allocated(xp_new)) return
+      deallocate(xp_new,vp_new)
+#ifdef PID
+      deallocate(pid_new)
+#endif
+   end subroutine free_drift_buffers
    subroutine buffer_potential(pot,n)
       implicit none
       integer(8) n
@@ -200,14 +336,14 @@ contains
       nsum=0
       do igz=1-2*ncb,nt+2*ncb
          do igy=1-2*ncb,nt+2*ncb
-            nsum=nsum+sum(rhoce(:,igy,igz))
+            nsum=nsum+sum(int(rhoce(:,igy,igz),8))
             idx_ex_r(igy,igz)=nsum ! right index
          enddo
       enddo
       !$omp paralleldo default(shared) private(igz,igy)
       do igz=1,nt
          do igy=1,nt
-            ppe_r(igy,igz)=idx_ex_r(igy,igz)-sum(rhoce(nt+1:,igy,igz))
+            ppe_r(igy,igz)=idx_ex_r(igy,igz)-sum(int(rhoce(nt+1:,igy,igz),8))
          enddo
       enddo
       !$omp endparalleldo
@@ -215,7 +351,7 @@ contains
       do igz=1,nt
          do igy=1,nt
             pp_l(igy,igz)=nsum+1
-            np_phy=sum(rhoce(1:nt,igy,igz))
+            np_phy=sum(int(rhoce(1:nt,igy,igz),8))
             nsum=nsum+np_phy
             pp_r(igy,igz)=nsum
             ppe_l(igy,igz)=ppe_r(igy,igz)-np_phy+1

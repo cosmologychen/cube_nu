@@ -1,10 +1,13 @@
 subroutine particle_mesh(density)
+   use, intrinsic :: iso_c_binding, only: c_size_t
    use omp_lib
    use variables
    use pencil_fft
    use cubefft
    implicit none
-   real,allocatable :: rho_ex(:,:,:),phi(:,:,:)[:,:,:],force(:,:,:,:)
+   real,allocatable :: phi(:,:,:)[:,:,:]
+   real,pointer,contiguous :: rho_ex(:,:,:),force(:,:,:,:),words(:)
+   integer rho_lower,rho_upper,force_upper
    integer,parameter :: nlayer=3 ! thread save for TSC intepolation
    integer i,j,k,l,np,idx(ndim,p+1),ilayer,i1,i2,i3,ix,iy,iz,n1(ndim),n2(ndim)
    integer(8) ip,nzero
@@ -34,7 +37,14 @@ subroutine particle_mesh(density)
 #endif
 
    !print*,'  allocate rho_ex:',1-pm%nex,pm%nphy+pm%nex
-   allocate(rho_ex(1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex,1-pm%nex:pm%nphy+pm%nex))
+   rho_lower=1-pm%nex
+   rho_upper=pm%nphy+pm%nex
+   call borrow_pm1((int(rho_upper,c_size_t)-rho_lower+1)**3,words)
+   if (associated(words)) then
+      rho_ex(rho_lower:rho_upper,rho_lower:rho_upper,rho_lower:rho_upper) => words
+   else
+      allocate(rho_ex(rho_lower:rho_upper,rho_lower:rho_upper,rho_lower:rho_upper))
+   endif
    density=0
    nbb=pm%nphy+pm%nex-1
    !call system_clock(t1,t_rate)
@@ -168,7 +178,8 @@ subroutine particle_mesh(density)
          enddo
       enddo
    enddo
-   deallocate(rho_ex)
+   if (.not.associated(words)) deallocate(rho_ex)
+   nullify(rho_ex,words)
    !sync all; call system_clock(t2,t_rate); !if (head) print*, 'den',real(t2-t1)/t_rate
 
    if (head .and. pm%pm_layer==1) print*, '  assign density done'
@@ -207,7 +218,13 @@ subroutine particle_mesh(density)
       phi=0
       phi(1:nc,1:nc,1:nc)=rho1
       call buffer_potential(phi,nc)
-      allocate(force(ndim,0:pm%nforce+1,0:pm%nforce+1,0:pm%nforce+1))
+      force_upper=pm%nforce+1
+      call borrow_pm1(ndim*(int(force_upper,c_size_t)+1)**3,words)
+      if (associated(words)) then
+         force(1:ndim,0:force_upper,0:force_upper,0:force_upper) => words
+      else
+         allocate(force(ndim,0:force_upper,0:force_upper,0:force_upper))
+      endif
       call grad(force,phi)
       deallocate(phi)
    endselect ! pm%pm_layer
@@ -336,7 +353,8 @@ subroutine particle_mesh(density)
          enddo
       enddo
    enddo
-   deallocate(force)
+   if (.not.associated(words)) deallocate(force)
+   nullify(force,words)
    !call system_clock(t2,t_rate)
    !print*, 'update v',real(t2-t1)/t_rate
 

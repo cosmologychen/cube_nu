@@ -12,7 +12,7 @@ module parameters
    integer,parameter :: izipx=-1 ! size to store xp as
 #endif
    integer,parameter :: izipv=2 ! size to store vp as
-   integer, parameter :: izipi = 8 ! if pids are on, size to store as
+   integer, parameter :: pid_disk_kind = 8 ! checkpoint/disk PID byte width
 
    ! cell resolution parameters
    integer,parameter :: nn=2
@@ -61,6 +61,12 @@ module parameters
    integer,parameter :: ngb=16 ! tile buffer, floor(apm1)+2
    integer(8),parameter :: ngt=ngp+2*ngb ! 416
    integer(8),parameter :: ng_global=ng*nn
+   integer(8),parameter :: np_pid_max=ng_global**3*merge(2_8,1_8,body_centered_cubic)
+#ifdef IZIPI_OVERRIDE
+   integer,parameter :: izipi=IZIPI_OVERRIDE ! number of int16 words per resident PID (2, 3, or 4)
+#else
+   integer,parameter :: izipi=merge(2,merge(3,4,np_pid_max<=2_8**48-1_8),np_pid_max<=2_8**32-1_8)
+#endif
    integer(8),parameter :: nc_global=nc*nn
 
    integer(8),dimension(7),parameter :: nfp=(ngp/nns)*ratio_sf ! 192*[1,2,4,6,8,12,16]

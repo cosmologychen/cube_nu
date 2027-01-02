@@ -6,6 +6,9 @@ subroutine checkpoint
 
    character(100) fn10,fn11,fn12,fn13,fn14,fn15,fn16,fn17,fn18,fn19
 
+#ifdef PID
+   integer(pid_disk_kind) id_range(2)
+#endif
    if (head) print*, 'checkpoint'
 
    fn10=output_name('info')
@@ -30,9 +33,11 @@ subroutine checkpoint
 !!  open(14,file=fn14,status='replace',access='stream'); write(14) vfield(:,1:nt,1:nt,1:nt,:,:,:); close(14)
 # ifdef PID
    !$omp section
-   open(15,file=fn15,status='replace',access='stream'); write(15) pid(:sim%nplocal); close(15)
-   if (head) print*, 'check PID range: ',minval(pid(:sim%nplocal)),maxval(pid(:sim%nplocal))
-   if (minval(pid(:sim%nplocal))<1) then
+   open(15,file=fn15,status='replace',access='stream')
+   call write_particle_ids(15,sim%nplocal,id_range)
+   close(15)
+   if (head) print*, 'check PID range: ',id_range
+   if (id_range(1)<1) then
       print*, 'pid are not all positive'
    endif
 # endif

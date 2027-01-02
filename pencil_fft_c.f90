@@ -30,7 +30,8 @@ module pencil_fft_c
   integer :: nw_c,nw_global_c,npen_c
   integer(8) :: planx,plany,planz,iplanx,iplany,iplanz
   real(rk),pointer :: rxyz(:,:,:) => null()
-  complex(rk),allocatable,target :: cxyz(:,:,:)
+  complex(rk),pointer,contiguous :: cxyz(:,:,:) => null()
+  complex(rk),allocatable,target :: cxyz_local(:,:,:)
   complex(rk),allocatable :: cyyxz(:,:,:,:)[:,:,:],czzzxy(:,:,:,:,:)[:,:,:]
 
 contains
@@ -195,9 +196,10 @@ contains
     sync all
   end subroutine x2c
 
-  subroutine create_penfft_plan(n_loc, forward_only)
+  subroutine create_penfft_plan(n_loc, forward_only, work)
     integer,intent(in) :: n_loc
     logical,intent(in),optional :: forward_only
+    complex(rk),pointer,contiguous,intent(in),optional :: work(:,:,:)
     logical :: need_inverse
     include 'fftw3.f'
 
@@ -207,7 +209,16 @@ contains
     npen_c=nw_c/nn
     need_inverse=.true.
     if (present(forward_only)) need_inverse=.not.forward_only
-    allocate(cxyz(nw_global_c/2+1,nw_c,npen_c))
+    if (present(work)) then
+      if (associated(work)) then
+        if (any(shape(work)/=[nw_global_c/2+1,nw_c,npen_c])) error stop 'pencil_fft_c: incorrect work shape'
+        cxyz=>work
+      endif
+    endif
+    if (.not.associated(cxyz)) then
+      allocate(cxyz_local(nw_global_c/2+1,nw_c,npen_c))
+      cxyz=>cxyz_local
+    endif
     if (need_inverse) call c_f_pointer(c_loc(cxyz),rxyz,[nw_global_c+2,nw_c,npen_c])
     allocate(cyyxz(nw_c,nn,nw_c/2+1,npen_c)[nn,nn,*])
     allocate(czzzxy(npen_c,nn,nn,nw_c/2+1,npen_c)[nn,nn,*])
@@ -236,6 +247,8 @@ contains
       call FFT_DESTROY(iplanz)
       nullify(rxyz)
     endif
-    deallocate(czzzxy,cyyxz,cxyz)
+    deallocate(czzzxy,cyyxz)
+    nullify(cxyz)
+    if (allocated(cxyz_local)) deallocate(cxyz_local)
   end subroutine destroy_penfft_plan
 end module

@@ -21,7 +21,7 @@ program displacement
 
 
    integer(4),allocatable :: rhoc(:,:,:,:,:,:),rhoc0(:,:,:,:,:,:)
-   integer(izipi),allocatable :: pid(:),shift_count(:)
+   integer(8),allocatable :: pid(:),shift_count(:)
    integer(izipx),allocatable :: xp(:,:)
 
    integer :: ip,iq(3),i_dim,idx1(3),idx2(3)

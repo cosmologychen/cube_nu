@@ -1,18 +1,17 @@
 subroutine particle_initialization
    use parameters
+   use variables, only: xp,vp,rhoc
 #ifdef PID
-   use variables, only: xp,xp_new,vp,vp_new,pid,pid_new
-#else
-   use variables, only: xp,xp_new,vp,vp_new
+   use variables, only: pid,read_particle_ids
 #endif
    use variables, only: sigma_vi,np_image_max,np_tile_max,sPk_step,Pk_cb_check,Pk_nu_check,sq_Pk_nu_ic,a_step,tau_step,sf_step,kh_lin,s_f
-! #ifdef ZIPX
-   use variables, only: rhoc
-! #endif
    implicit none
 
    character(100) fn10,fn11,fn12,fn13,fn14,fn15,fn16,fn17,fn18,fn19,str_z
    integer i
+#ifdef PID
+   integer(pid_disk_kind) id_range(2)
+#endif
    call tic(41)
    if (head) then
       print*, '',sim%cur_checkpoint
@@ -32,6 +31,10 @@ subroutine particle_initialization
    read(10) sim
    close(10)
    sim%a=1./(1+z_checkpoint(sim%cur_checkpoint))
+   if (sim%nplocal<0 .or. sim%nplocal>np_image_max) then
+      print *, 'image', this_image(), 'checkpoint particle count', sim%nplocal, 'capacity', np_image_max
+      error stop 'checkpoint particle count exceeds image capacity'
+   endif
    sigma_vi=sim%sigma_vi
 
 
@@ -44,14 +47,14 @@ subroutine particle_initialization
 
 
 
-   allocate(xp(3,np_image_max)[nn,nn,*],xp_new(3,np_tile_max))
-   allocate(vp(3,np_image_max)[nn,nn,*],vp_new(3,np_tile_max))
+   allocate(xp(3,np_image_max)[nn,nn,*])
+   allocate(vp(3,np_image_max)[nn,nn,*])
 ! #ifdef ZIPX
    allocate(rhoc(1-ncb:nt+ncb,1-ncb:nt+ncb,1-ncb:nt+ncb,nnt,nnt,nnt)[nn,nn,*])
 ! #endif
    !allocate(vfield(3,1-ncb:nt+ncb,1-ncb:nt+ncb,1-ncb:nt+ncb,nnt,nnt,nnt)[nn,nn,*])
 #ifdef PID
-   allocate(pid(np_image_max)[nn,nn,*],pid_new(np_tile_max))
+   allocate(pid(np_image_max)[nn,nn,*])
 #endif
 ! open(11,file=fn11,status='old',access='stream'); read(11) xp(:,:sim%nplocal); close(11)
 ! open(12,file=fn12,status='old',access='stream'); read(12) vp(:,:sim%nplocal); close(12)
@@ -79,9 +82,10 @@ subroutine particle_initialization
 !!    open(14,file=fn14,status='old',access='stream'); read(14) vfield(:,1:nt,1:nt,1:nt,:,:,:); close(14)
 # ifdef PID
    !$omp section
-   open(15,file=fn15,status='old',access='stream'); read(15) pid(:sim%nplocal); close(15)
-   !print*, '  image',this_image(),' PID range: ',minval(pid(:sim%nplocal)),maxval(pid(:sim%nplocal))
-   if (minval(pid(:sim%nplocal))<1) then
+   open(15,file=fn15,status='old',access='stream')
+   call read_particle_ids(15,sim%nplocal,id_range)
+   close(15)
+   if (id_range(1)<1) then
       print*, 'warning: pid are not all positive'
       !stop
    endif

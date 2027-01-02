@@ -1,11 +1,17 @@
 subroutine drift
-   use variables
+   use, intrinsic :: iso_c_binding, only: c_associated, c_f_pointer, c_ptr
+   use cubefft, only: borrow_drift_views
+#ifdef PID
+   use variables, x_store=>xp_new, v_store=>vp_new, id_store=>pid_new
+#else
+   use variables, x_store=>xp_new, v_store=>vp_new
+#endif
    implicit none
 
 
    integer,parameter :: width=16
    integer i,j,k,ilayer,nlayer,bitval(width),lane(8,0:255)
-   integer(8) nphysical
+   integer(8) nphysical,tile_stored
    integer(8) idx,np_prev,npcheck,ip,nsrc,idx_ex_r(1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb)
    integer(8),allocatable :: idx_base(:,:,:)
    integer(4),allocatable :: rhoce(:,:,:),rholocal(:,:,:)
@@ -15,6 +21,19 @@ subroutine drift
    logical safe_layers
    real(8) sum_c,sum_r,sum_s
    !real,allocatable :: vfield_new(:,:,:,:)
+#ifdef ZIPX
+   integer(izipx),pointer,contiguous :: xp_new(:,:)
+#else
+   real(4),pointer,contiguous :: xp_new(:,:)
+#endif
+#ifdef ZIPV
+   integer(izipv),pointer,contiguous :: vp_new(:,:)
+#else
+   real(4),pointer,contiguous :: vp_new(:,:)
+#endif
+#ifdef PID
+   type(pid_slot),pointer,contiguous :: pid_new(:)
+#endif
 
    if (head) print*,'drift'
    call tic(2)
@@ -22,7 +41,7 @@ subroutine drift
    !allocate(vfield_new(3,1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb))
    allocate(rhoce(1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb))
    allocate(rholocal(1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb))
-   allocate(idx_base(1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb,1-2*ncb:nt+2*ncb))
+   allocate(idx_base(1:nt,1:nt,1:nt))
    dt_mid=(dt_old+dt)/2
    if (head) print*,'  dt_mid =',dt_mid
    overhead_tile=0
@@ -67,11 +86,6 @@ subroutine drift
             ! for empty coarse cells, use previous-step vfield
             !vfield_new=0
             !vfield_new(:,1-ncb:nt+ncb,1-ncb:nt+ncb,1-ncb:nt+ncb)=vfield(:,:,:,:,itx,ity,itz)*weight_v
-            xp_new=0
-            vp_new=0
-#   ifdef PID
-            pid_new=0
-#   endif
             sync all
             !if (head) print*,'    density loop'; sync all
             nphysical=0
@@ -91,18 +105,16 @@ subroutine drift
             if (nphysical/=pp_r(nt,nt)) error stop 'drift physical count mismatch'
             overhead_tile=max(overhead_tile,idx_ex_r(nt+2*ncb,nt+2*ncb)/real(np_tile_max))
 
-            if (idx_ex_r(nt+2*ncb,nt+2*ncb)>np_tile_max) then
-               print*, '  error: too many particles in this tile+buffer'
-               print*, '  ',idx_ex_r(nt+2*ncb,nt+2*ncb),'>',np_tile_max
-               print*, '  on',this_image(), itx,ity,itz
-               print*, '  please set tile_buffer larger'
-               error stop
+            if (pp_r(nt,nt)>np_image_max-np_prev) then
+               print *, 'image', this_image(), 'tile', itx, ity, itz, 'required', np_prev+pp_r(nt,nt), 'capacity', np_image_max
+               error stop 'particle drift exceeds image capacity'
             endif
-            ! 每个目标格的零起始写入位置，只对扩展网格做一次逆向前缀和。
-            do k=1-2*ncb,nt+2*ncb
-               do j=1-2*ncb,nt+2*ncb
-                  idx=idx_ex_r(j,k)
-                  do i=nt+2*ncb,1-2*ncb,-1
+            call prepare_tile()
+            ! 仅对物理目标格做逆向前缀和，halo 到达只计数不暂存。
+            do k=1,nt
+               do j=1,nt
+                  idx=pp_r(j,k)
+                  do i=nt,1,-1
                      idx=idx-rhoce(i,j,k)
                      idx_base(i,j,k)=idx
                   enddo
@@ -125,10 +137,7 @@ subroutine drift
                error stop
             endif
 #   ifdef PID
-            idx=idx_ex_r(nt+2*ncb,nt+2*ncb)
-            if (idx>0) then
-               if (any(pid_new(:idx)==0_8)) error stop 'found 0 in pid_new'
-            endif
+            if (tile_stored>0 .and. any(pid_is_zero(pid_new(:tile_stored)))) error stop 'found 0 in pid_new'
 #   endif
 
 
@@ -144,7 +153,7 @@ subroutine drift
                   vp(:,np_prev+pp_l(j,k):np_prev+pp_r(j,k))=vp_new(:,ppe_l(j,k):ppe_r(j,k))
 #     ifdef PID
                   pid(np_prev+pp_l(j,k):np_prev+pp_r(j,k))=pid_new(ppe_l(j,k):ppe_r(j,k))
-                  if (pid_min(pid_new(ppe_l(j,k):ppe_r(j,k)))==0_8) then
+                  if (any(pid_is_zero(pid_new(ppe_l(j,k):ppe_r(j,k))))) then
                      print*,'found 0 in delete'
                      print*,itx,ity,itz
                      print*,k,j
@@ -156,6 +165,7 @@ subroutine drift
                enddo
             enddo
             !$omp endparalleldo
+            call release_tile()
             np_prev=np_prev+pp_r(nt,nt)
             ! update rhoc
             rhoc(:,:,:,itx,ity,itz)=0
@@ -165,16 +175,11 @@ subroutine drift
          enddo
       enddo
    enddo ! end looping over tiles
+   call free_drift_buffers()
    sim%nplocal=np_prev
-   xp(:,sim%nplocal+1:)=0
-   vp(:,sim%nplocal+1:)=0
 # ifdef PID
-   pid(sim%nplocal+1:)=0
-   !print*, '  check PID range:',minval(pid(:sim%nplocal)),maxval(pid(:sim%nplocal))
-   if (pid_min(pid(:sim%nplocal))<1_8) then
-      print*, '  pid are not all positive'
-      print*, '  number of 0s =',count(pid(:sim%nplocal)==0)
-      print*, minloc(pid(:sim%nplocal))
+   if (sim%nplocal>0 .and. invalid_particle_ids(sim%nplocal)) then
+      call report_invalid_ids(sim%nplocal)
       error stop
    endif
 # endif
@@ -218,17 +223,50 @@ subroutine drift
    sync all
 
 contains
+
+   subroutine prepare_tile()
+      tile_stored=pp_r(nt,nt)
+      ppe_l=pp_l
+      ppe_r=pp_r
+      call acquire_tile(max(1_8,tile_stored))
 #ifdef PID
-   recursive integer(8) function pid_min(ids) result(low)
-      integer(8),contiguous,intent(in) :: ids(:)
-      integer(8) m
-      low=huge(0_8)
-      !$omp simd reduction(min:low)
-      do m=1,size(ids,kind=8)
-         low=min(low,ids(m))
-      enddo
-   endfunction pid_min
+      pid_new=empty_pid
 #endif
+   end subroutine prepare_tile
+
+   subroutine acquire_tile(slots)
+      integer(8), intent(in) :: slots
+      type(c_ptr) x_address,v_address,id_address
+
+      call borrow_drift_views(slots,x_address,v_address,id_address)
+      if (.not.c_associated(x_address)) then
+         call reserve_drift_buffers(slots)
+         call bind_tile_buffers(slots)
+         return
+      endif
+      call c_f_pointer(x_address,xp_new,[3_8,slots])
+      call c_f_pointer(v_address,vp_new,[3_8,slots])
+#ifdef PID
+      call c_f_pointer(id_address,pid_new,[slots])
+#endif
+   end subroutine acquire_tile
+
+   subroutine bind_tile_buffers(slots)
+      integer(8), intent(in) :: slots
+
+      xp_new=>x_store(:,:slots)
+      vp_new=>v_store(:,:slots)
+#ifdef PID
+      pid_new=>id_store(:slots)
+#endif
+   end subroutine bind_tile_buffers
+
+   subroutine release_tile()
+      nullify(xp_new,vp_new)
+#ifdef PID
+      nullify(pid_new)
+#endif
+   end subroutine release_tile
 
    recursive subroutine drift_row(j0,k0,place,physical_count)
       integer,intent(in) :: j0,k0
@@ -351,37 +389,41 @@ contains
                   hx(ngroup)=tx; hy(ngroup)=ty; hz(ngroup)=tz
                   counts(ngroup)=nhit
                else
-                  dest=idx_base(tx,ty,tz)+rholocal(tx,ty,tz)
-                  rholocal(tx,ty,tz)=rholocal(tx,ty,tz)+nhit
-                  if (nhit==n) then
-                     do d=1,3
-                        !$omp simd
-                        do q=1,n
-                           xp_new(d,dest+q)=xnext(d,q)
-                        enddo
-                     enddo
-                     vp_new(:,dest+1:dest+n)=vp(:,first+1:first+n)
-#ifdef PID
-                     pid_new(dest+1:dest+n)=pid(first+1:first+n)
-#endif
+                  if (tx<1 .or. tx>nt .or. ty<1 .or. ty>nt .or. tz<1 .or. tz>nt) then
+                     rholocal(tx,ty,tz)=rholocal(tx,ty,tz)+nhit
                   else
-                     lower=iand(mask,255); upper=shiftr(mask,8)
-                     nlow=popcnt(lower)
-                     pick(:nlow)=lane(:nlow,lower)
-                     pick(nlow+1:nhit)=8+lane(:nhit-nlow,upper)
-                     do d=1,3
+                     dest=idx_base(tx,ty,tz)+rholocal(tx,ty,tz)
+                     rholocal(tx,ty,tz)=rholocal(tx,ty,tz)+nhit
+                     if (nhit==n) then
+                        do d=1,3
+                           !$omp simd
+                           do q=1,n
+                              xp_new(d,dest+q)=xnext(d,q)
+                           enddo
+                        enddo
+                        vp_new(:,dest+1:dest+n)=vp(:,first+1:first+n)
+#ifdef PID
+                        pid_new(dest+1:dest+n)=pid(first+1:first+n)
+#endif
+                     else
+                        lower=iand(mask,255); upper=shiftr(mask,8)
+                        nlow=popcnt(lower)
+                        pick(:nlow)=lane(:nlow,lower)
+                        pick(nlow+1:nhit)=8+lane(:nhit-nlow,upper)
+                        do d=1,3
+                           !$omp simd
+                           do q=1,nhit
+                              xp_new(d,dest+q)=xnext(d,pick(q))
+                              vp_new(d,dest+q)=vp(d,first+pick(q))
+                           enddo
+                        enddo
+#ifdef PID
                         !$omp simd
                         do q=1,nhit
-                           xp_new(d,dest+q)=xnext(d,pick(q))
-                           vp_new(d,dest+q)=vp(d,first+pick(q))
+                           pid_new(dest+q)=pid(first+pick(q))
                         enddo
-                     enddo
-#ifdef PID
-                     !$omp simd
-                     do q=1,nhit
-                        pid_new(dest+q)=pid(first+pick(q))
-                     enddo
 #endif
+                     endif
                   endif
                endif
                if (nhit==n) exit

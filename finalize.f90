@@ -27,9 +27,10 @@ subroutine finalize
     call get_tf_cb2matter
     deallocate(Gk1,Gk2,Gk3_2,Gk3_4,Gk3_6,Gk3_8)!,Gk3_12)!,Gk3_16)
   endif
-  deallocate(xp,xp_new,vp,vp_new,rhoc)
+  deallocate(xp,vp,rhoc)
+  call free_drift_buffers()
 #ifdef PID
-  deallocate(pid,pid_new)
+  deallocate(pid)
 #endif
   if (head) then
    open(101,file=output_name('tcat'),status='replace',access='stream')

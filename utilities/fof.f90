@@ -247,9 +247,9 @@ program CUBE_FoF
    use omp_lib
    ! 显式导入避免 variables 中的 pid 等名字与本入口的 CRS 所有权冲突。
    use variables, only: ncore,nn,nnt,ratio_cs,nc,nt,box,b_link,np_halo_min,ninfo, &
-      izipx,izipi,ishift,rshift,x_resolution,nmax_redshift,n_checkpoint,z_checkpoint, &
+      izipx,ishift,rshift,x_resolution,nmax_redshift,n_checkpoint,z_checkpoint, &
       z_halofind,sim,head,image,rank,icx,icy,icz,inx,iny,inz,itx,ity,itz,iteam,ijk, &
-      xp_new,vp_new,pid_new,opath,output_name,output_name_halo,z2str, &
+      xp_new,vp_new,opath,output_name,output_name_halo,z2str, &
       type_halo_catalog_header,type_halo_catalog_array
    use iso_c_binding, only: c_int
    use iso_fortran_env, only: file_storage_size
@@ -291,7 +291,8 @@ program CUBE_FoF
    ! CRS、PID 和所有权声明复制自 fof_new/clean/fof.f90，已通过300_1536全量回归。
    integer,parameter :: x_units=3*storage_size(xp_new)/file_storage_size
    integer,parameter :: v_units=3*storage_size(vp_new)/file_storage_size
-   integer,parameter :: id_units=storage_size(0_izipi)/file_storage_size
+   integer,parameter :: id_units=storage_size(0_8)/file_storage_size
+   integer(8),allocatable :: pid_row(:)
    integer :: ux,uv,uid,u_members,ilo,ihi,row_start,row_count,row_capacity
    integer :: pass,icell,ip_source,ip_target,ithread,my_start,step,p,root,g,ngroup,gpos
    integer(8) :: file_length,expected_length
@@ -471,7 +472,7 @@ program CUBE_FoF
                      allocate(rhoc_local(nt,nt,nt,nnt,nnt,nnt),offset_map(nt,nt,nt,nnt,nnt,nnt))
                      open(iteam,file=output_name('np'),access='stream'); read(iteam) rhoc_local; close(iteam)
                      row_capacity=maxval(sum(rhoc_local,dim=1))
-                     allocate(xp_new(3,row_capacity),vp_new(3,row_capacity),pid_new(row_capacity))
+                     allocate(xp_new(3,row_capacity),vp_new(3,row_capacity),pid_row(row_capacity))
                      open(newunit=ux,file=output_name('xp'),access='stream',status='old',action='read')
                      open(newunit=uv,file=output_name('vp'),access='stream',status='old',action='read')
                      open(newunit=uid,file=output_name('id'),access='stream',status='old',action='read')
@@ -504,7 +505,7 @@ program CUBE_FoF
                                        read(ux,pos=1_8+int(row_start,8)*x_units) xp_new(:,:row_count)
                                        if (pass==2) then
                                           read(uv,pos=1_8+int(row_start,8)*v_units) vp_new(:,:row_count)
-                                          read(uid,pos=1_8+int(row_start,8)*id_units) pid_new(:row_count)
+                                          read(uid,pos=1_8+int(row_start,8)*id_units) pid_row(:row_count)
                                        endif
                                     endif
                                     do i = merge(1, mod(ijk_neighbor(1, 1)+1, nt), itx*nt-nt >= ijk_neighbor(1, 1)),merge(nt, mod(ijk_neighbor(2, 1)+1, nt)-1, itx*nt <= ijk_neighbor(2, 1))
@@ -532,7 +533,7 @@ program CUBE_FoF
                                              ip_target=cell_cursor(idx(1),idx(2),idx(3))
                                              xv(1:3,ip_target)=pos1
                                              xv(4:6,ip_target)=vp_new(:,ip_source)
-                                             pid(ip_target)=pid_new(ip_source)
+                                             pid(ip_target)=pid_row(ip_source)
                                              cell_cursor(idx(1),idx(2),idx(3))=ip_target+1
                                           endif
                                        enddo
@@ -544,7 +545,7 @@ program CUBE_FoF
                         enddo
                      enddo
                      close(ux); close(uv); close(uid)
-                     deallocate(xp_new,vp_new,pid_new,rhoc_local,offset_map)
+                     deallocate(xp_new,vp_new,pid_row,rhoc_local,offset_map)
                      n2 = jp-n1+1
                      if (n2 /= np_neighbors(iq1,iq2,iq3) ) then
                         write(log_unit, *)  iq1-2,iq2-2,iq3-2,image

@@ -1,4 +1,6 @@
 module pencil_fft_global
+   use, intrinsic :: iso_c_binding, only: c_float_complex
+   use cubefft, only: borrow_power_fft
    use parameters, only: nfg,nfg_global
    use pencil_fft_c, only: cxyz_global => cxyz, create_penfft_plan, destroy_penfft_plan, pencil_fft_forward
    implicit none
@@ -10,7 +12,9 @@ module pencil_fft_global
 contains
 
    subroutine create_penfft_plan_global
-      call create_penfft_plan(int(nfg),forward_only=.true.)
+      complex(c_float_complex),pointer,contiguous :: work(:,:,:)
+      call borrow_power_fft(work)
+      call create_penfft_plan(int(nfg),forward_only=.true.,work=work)
    end subroutine create_penfft_plan_global
 
    subroutine pencil_fft_forward_global

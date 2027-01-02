@@ -197,7 +197,7 @@ contains
       integer i,j,k,l,ilayer,n,idx1(3),idx2(3),ix,iy,iz,i1,i2,i3,itile,cur_checkpoint
       integer(8) ip,nplocal,npglobal,nzero,np
       real pos1(3),dx1(3),dx2(3),xpos(ndim),nbb
-      real(4),allocatable :: rho_grid(:,:,:)[:,:,:]
+      real(4),pointer,contiguous :: rho_grid(:,:,:),grid_words(:)
       ! real(8),save :: rho8[*]
       real xi_log(6,0:npbin),kmin,xi_real(6),xi_cdm_log(6,0:npbin)
       real a1(6),a2(6),k2(6),b2(6),c2(6)
@@ -205,7 +205,13 @@ contains
       real k_need_log,a,k_global_max,k_std_max
 
 
-      allocate(rho1_global(nfg,nfg,nfg)[nn,nn,*],rho_grid(0:nfg+1,0:nfg+1,0:nfg+1)[nn,nn,*])
+      allocate(rho1_global(nfg,nfg,nfg)[nn,nn,*])
+      call borrow_power_density(grid_words)
+      if (associated(grid_words)) then
+         rho_grid(0:nfg+1,0:nfg+1,0:nfg+1) => grid_words
+      else
+         allocate(rho_grid(0:nfg+1,0:nfg+1,0:nfg+1))
+      endif
       ! print*, ' global_power',image
       sync all
 
@@ -327,7 +333,8 @@ contains
             enddo
          enddo
       enddo
-      deallocate(rho_grid)
+      if (.not.associated(grid_words)) deallocate(rho_grid)
+      nullify(rho_grid,grid_words)
       if (head) print*, 'check: min,max,sum of rho_grid = '
       ! if (head)
       print*, minval(rho1_global),maxval(rho1_global),sum(rho1_global*1d0),sum(rhoc*1d0)

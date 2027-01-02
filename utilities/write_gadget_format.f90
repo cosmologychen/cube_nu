@@ -12,7 +12,7 @@ program convert_format
   real(4),allocatable :: xp(:,:)
 #endif
   integer(izipv),allocatable :: vp(:,:)
-  integer(izipi),allocatable :: pid(:)
+  integer(8),allocatable :: pid(:)
   integer(4),allocatable :: rhoc(:,:,:,:,:,:)
   real(4),allocatable :: xv(:,:)!,vc(:,:,:,:,:,:,:)
   character(20) str_z,str_i

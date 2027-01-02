@@ -6,7 +6,7 @@ program write_gadget_snapshot_and_find_fof_halos
   integer np_iso,np_mem,np_head,np_last
   integer(8) nlast,nzero,ip,jp,npglobal_long,npglobal[*],npfile_max,p1,p2
   integer(4),allocatable :: np_halo_all(:),np_halo(:),offset(:),mass_halo(:)
-  integer(izipi),allocatable :: hoc(:,:,:),ll(:),llgp(:),hcgp(:),ecgp(:),iph_halo_all(:),iph_halo(:),pid_halo(:),pid_list(:),pid_last
+  integer(8),allocatable :: hoc(:,:,:),ll(:),llgp(:),hcgp(:),ecgp(:),iph_halo_all(:),iph_halo(:),pid_halo(:),pid_list(:),pid_last
   real rp2,rsq,xf_hoc(3),pos1(3),box_real
   real,allocatable :: xv(:,:),dxv(:,:),xv_mean(:,:)
   character(6) str_snap,str_rank
@@ -79,7 +79,7 @@ program write_gadget_snapshot_and_find_fof_halos
     if (head) print*, 'particle initialization at ',z2str(z_checkpoint(cur_checkpoint))
     if (head) print*, output_name('info')
     call particle_initialization
-    deallocate(xp_new,vp_new,pid_new)
+    call free_drift_buffers()
     
     allocate(xv(6,sim%nplocal)) ! float format xv
     nlast=0
@@ -110,7 +110,7 @@ program write_gadget_snapshot_and_find_fof_halos
       stop
     endif
 
-    if (sim%nplocal>2**31-1) then
+    if (sim%nplocal>huge(0_4)) then
       print*, '  warning: sim%nplocal=',sim%nplocal,' > 2^31-1'
     endif
     !npglobal=sim%npglobal
@@ -125,7 +125,7 @@ program write_gadget_snapshot_and_find_fof_halos
     npglobal=npglobal[1]
     npglobal_long=npglobal
 
-    if (npglobal>2**31-1 .and. head) then
+    if (npglobal>huge(0_4) .and. head) then
       print*,'  notice: npglobal =',npglobal,' > 2^31-1'
       print*,'  npglobal LW, HW =',npglobal_2
     endif
@@ -151,8 +151,8 @@ program write_gadget_snapshot_and_find_fof_halos
       print*, xv(:,1)
       print*, 'last particle: x,y,z [kpc/h]; vx,vy,vz [km/s/sqrt(a)]'
       print*, xv(:,sim%nplocal)
-      print*, 'first PID =', pid(1)
-      print*, 'last PID  =', pid(sim%nplocal)
+      print*, 'first PID =', unpack_pid(pid(1))
+      print*, 'last PID  =', unpack_pid(pid(sim%nplocal))
     endif
 
     ! 拆分成多个子文件
@@ -178,7 +178,7 @@ program write_gadget_snapshot_and_find_fof_halos
       write(11) io_header ! 1st block: 256 byte header
       write(11) xv(1:3,p1:p2) ! 2nd block: positions
       write(11) xv(4:6,p1:p2) ! 3rd block: velocities
-      write(11) pid(p1:p2)    ! 4th block: PIDs
+      call write_gadget_ids(11,p1,p2)    ! 4th block: PIDs
       close(11)
     enddo
 
@@ -234,7 +234,7 @@ program write_gadget_snapshot_and_find_fof_halos
           ip=nzero+l; jp=nlast+l
           xv(1:3,jp)=ratio_cs*([i,j,k]-1+(int(xp(:,ip)+ishift,izipx)+rshift)*x_resolution) ! coarse grid
           xv(4:6,jp)=vp(:,ip)
-          pid_list(jp)=pid(ip)
+          pid_list(jp)=unpack_pid(pid(ip))
         enddo
         nlast=nlast+np
       enddo

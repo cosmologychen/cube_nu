@@ -53,7 +53,7 @@ parameters.o: Makefile basic_functions.f08
 variables.o: parameters.o simd.inc
 pencil_fft.o: parameters.o
 pencil_fft_c.o: parameters.o
-pencil_fft_global.o: parameters.o pencil_fft_c.o
+pencil_fft_global.o: parameters.o pencil_fft_c.o cubefft.o
 cicpower_global.o: ./neutrinos/cicpower_global.f90 variables.o cubefft.o pencil_fft.o pencil_fft_global.o parameters.o
 	$(FC) $(OFLAG) $(JCC_FIX_FLAG) $(OPTIONS) $< -o $@ $(FFTFLAG)
 power_nu.o: ./neutrinos/power_nu.f90 pencil_fft.o cicpower_global.o
@@ -63,6 +63,7 @@ particle_mesh.o: variables.o pencil_fft.o cubefft.o power_nu.o
 initialize.o: variables.o Green.o cubefft.o pencil_fft.o power_nu.o z_checkpoint.txt z_halofind.txt
 finalize.o: variables.o cubefft.o pencil_fft.o power_nu.o
 kick.o: kick.f90 pm32_order.inc power_nu.o variables.o cubefft.o pencil_fft.o
+drift.o: cubefft.o
 
 main.o: $(filter-out main.o,$(OBJFILE))
 $(filter-out parameters.o variables.o,$(OBJFILE)): variables.o
@@ -145,7 +146,7 @@ $(B)/parameters.o: parameters.f90 basic_functions.f08 | $(B)
 	$(F90COMPILE) $< -o $@ $(FFTFLAG)
 $(B)/variables.o: $(B)/parameters.o simd.inc
 $(B)/pencil_fft.o $(B)/pencil_fft_c.o: $(B)/parameters.o
-$(B)/pencil_fft_global.o: $(B)/parameters.o $(B)/pencil_fft_c.o
+$(B)/pencil_fft_global.o: $(B)/parameters.o $(B)/pencil_fft_c.o $(B)/cubefft.o
 $(B)/Green.o: Green/Green.f90 $(B)/parameters.o $(B)/variables.o | $(B)
 	$(F90COMPILE) $< -o $@
 $(B)/cicpower_global.o: neutrinos/cicpower_global.f90 $(B)/variables.o $(B)/cubefft.o \
@@ -154,6 +155,7 @@ $(B)/cicpower_global.o: neutrinos/cicpower_global.f90 $(B)/variables.o $(B)/cube
 $(B)/power_nu.o: neutrinos/power_nu.f90 $(B)/pencil_fft.o $(B)/cicpower_global.o | $(B)
 	$(F90COMPILE) $< -o $@ $(FFTFLAG)
 $(B)/cubefft.o: $(B)/pencil_fft.o
+$(B)/drift.o: $(B)/cubefft.o
 $(B)/timestep.o: $(B)/power_nu.o $(B)/variables.o
 $(B)/particle_mesh.o: $(B)/variables.o $(B)/pencil_fft.o $(B)/cubefft.o $(B)/power_nu.o
 $(B)/initialize.o: $(B)/variables.o $(B)/Green.o $(B)/cubefft.o $(B)/pencil_fft.o \
