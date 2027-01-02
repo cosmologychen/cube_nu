@@ -38,3 +38,7 @@ log/
 # Temporary local analysis/input files
 LUT_DESIGN.md
 neutrinos/s_a_tau_H.txt
+
+# CUDA implementation sources must remain visible to Git despite global ignores
+!pp_force_kernel.cu
+!pm3_fft_cuda.cu
